@@ -347,7 +347,7 @@ void calculate_total_rhokappa(Grid& g, Field3D<double>& rho_d, Field<Prims>& wg,
                                     Field3D<double>& rhokappa_abs, Field3D<double>& rhokappa_sca);
 
 void calculate_total_rhokappa(Grid& g, Field3D<Prims>& qd, Field<Prims>& wg, Field<double>& rho_tot, DSHARP_opacs& opacs,
-                                    Field3D<double>& rhokappa_abs, Field3D<double>& rhokappa_sca, Molecule& mol);
+                                    Field3D<double>& rhokappa_abs, Field3D<double>& rhokappa_sca, Molecules& mol);
 
 void calculate_grain_rhokappa(Grid& g, Field3D<Prims>& qd, DSHARP_opacs& opacs,
                                     Field3D<double>& rhokappa_abs_grain, Field3D<double>& rhokappa_sca_grain);

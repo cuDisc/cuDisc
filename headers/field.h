@@ -293,6 +293,14 @@ class Field3DRef {
         _ptr(f._ptr.get())
     { } ;
 
+    // View of the entries [k0, k0+n) of each cell of f. stride_d is still
+    // that of f, so the view must only be accessed through (i,j,k).
+    __host__ __device__
+    Field3DRef(const Field3DRef<T>& f, int k0, int n)
+      : Nd(n), stride_Zd(f.stride_Zd), stride_d(f.stride_d),
+        _ptr(f._ptr + k0)
+    { } ;
+
     __host__ __device__ 
     int index(int i, int j, int k) const {
         return i*stride_Zd + j*stride_d  + k ;
@@ -356,6 +364,7 @@ class Field3DConstRef {
        _ptr(f._ptr.get())  
     {  } ;
 
+    __host__ __device__
     Field3DConstRef(const Field3DRef<T>& f)
       : Nd(f.Nd), stride_Zd(f.stride_Zd), stride_d(f.stride_d),
        _ptr(f._ptr)  
@@ -364,6 +373,13 @@ class Field3DConstRef {
     explicit Field3DConstRef(const Field<T>& f)
       : Nd(1), stride_Zd(f.stride), stride_d(1),
         _ptr(f._ptr.get())
+    { } ;
+
+    // View of the entries [k0, k0+n) of each cell of f (see Field3DRef)
+    __host__ __device__
+    Field3DConstRef(const Field3DConstRef<T>& f, int k0, int n)
+      : Nd(n), stride_Zd(f.stride_Zd), stride_d(f.stride_d),
+        _ptr(f._ptr + k0)
     { } ;
 
     __host__ __device__ 
@@ -387,8 +403,130 @@ class Field3DConstRef {
     }
 
  private:
-    const T* _ptr; 
+    const T* _ptr;
 
+} ;
+
+
+/* class Field4D
+ *
+ *  A Field3D with an extra (species) index: element (i, j, s, k) for s < Ns
+ *  and k < Nd. The species of a cell are stored one after another with no
+ *  padding between them, i.e. as entry s*Nd + k of a Field3D with Ns*Nd
+ *  entries per cell. Hence there are two 3D views of the same memory:
+ *    - flat(): the whole Field3D, e.g. for code that treats the species as
+ *      extra bins (coagulation tracers, DensityView, floors, I/O);
+ *    - species(s): a Field3DRef to the Nd entries of species s, which 3D
+ *      kernels can use unchanged. It shares the stride of the whole cell, so
+ *      it must only be accessed through (i,j,k), never as a flat buffer.
+ */
+template<typename T> class Field4DRef ;
+template<typename T> class Field4DConstRef ;
+
+template<typename T>
+class Field4D {
+
+ public:
+    int Ns ;
+    int Nd ;
+
+    Field4D(int NR, int NZ, int Ns_, int Nd_, int block_size=-1)
+      : Ns(Ns_), Nd(Nd_), _f(NR, NZ, Ns_*Nd_, block_size)
+    { }
+
+    T& operator()(int i, int j, int s, int k) {
+        return _f(i, j, s*Nd + k) ;
+    }
+
+    T operator()(int i, int j, int s, int k) const {
+        return _f(i, j, s*Nd + k) ;
+    }
+
+    Field3D<T>& flat() { return _f ; }
+    const Field3D<T>& flat() const { return _f ; }
+
+    Field3DRef<T> species(int s) {
+        return Field3DRef<T>(Field3DRef<T>(_f), s*Nd, Nd) ;
+    }
+
+    Field3DConstRef<T> species(int s) const {
+        return Field3DConstRef<T>(Field3DConstRef<T>(_f), s*Nd, Nd) ;
+    }
+
+ private:
+    Field3D<T> _f ;
+} ;
+
+/* class Field4DRef / Field4DConstRef
+ *
+ * Reference types for Field4D, for passing to kernels (see Field3DRef).
+ */
+template<typename T>
+class Field4DRef {
+
+ public:
+    int Ns ;
+    int Nd ;
+
+    Field4DRef(Field4D<T>& f)
+      : Ns(f.Ns), Nd(f.Nd), _f(f.flat())
+    { }
+
+    __host__ __device__
+    T& operator()(int i, int j, int s, int k) {
+        return _f(i, j, s*Nd + k) ;
+    }
+
+    __host__ __device__
+    T operator()(int i, int j, int s, int k) const {
+        return _f(i, j, s*Nd + k) ;
+    }
+
+    __host__ __device__
+    Field3DRef<T> flat() const { return _f ; }
+
+    __host__ __device__
+    Field3DRef<T> species(int s) const {
+        return Field3DRef<T>(_f, s*Nd, Nd) ;
+    }
+
+ private:
+    Field3DRef<T> _f ;
+
+    friend class Field4DConstRef<T> ;
+} ;
+
+template<typename T>
+class Field4DConstRef {
+
+ public:
+    int Ns ;
+    int Nd ;
+
+    Field4DConstRef(const Field4D<T>& f)
+      : Ns(f.Ns), Nd(f.Nd), _f(f.flat())
+    { }
+
+    __host__ __device__
+    Field4DConstRef(const Field4DRef<T>& f)
+      : Ns(f.Ns), Nd(f.Nd), _f(f._f)
+    { }
+
+    __host__ __device__
+    T operator()(int i, int j, int s, int k) const {
+        return _f(i, j, s*Nd + k) ;
+    }
+
+    __host__ __device__
+    Field3DConstRef<T> flat() const { return _f ; }
+
+    __host__ __device__
+    Field3DConstRef<T> species(int s) const {
+        return Field3DConstRef<T>(_f, s*Nd, Nd) ;
+    }
+
+ private:
+    Field3DConstRef<T> _f ;
 } ;
 
 

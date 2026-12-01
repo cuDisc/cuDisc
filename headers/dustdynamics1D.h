@@ -29,7 +29,7 @@ inline __host__ __device__ double get_rho(const Prims1D& w) { return w.Sig ; }
 inline __host__ __device__ double& get_rho(Prims1D& w) { return w.Sig ; }
 
 struct Prims ;
-class Molecule ;
+class Molecules ;
 
 template<bool use_full_stokes=false>
 class DustDyn1D {
@@ -55,7 +55,7 @@ class DustDyn1D {
         }
 
         void operator() (Grid& g, Field3D<Prims1D>& W_d, Field<Prims1D>& W_g, double dt) ;
-        void operator() (Grid& g, Field3D<Prims1D>& W_d, Field<Prims1D>& W_g, Molecule& mol, Field3D<double>& D_vap, double dt, SizeGrid& sizes) ;
+        void operator() (Grid& g, Field3D<Prims1D>& W_d, Field<Prims1D>& W_g, Molecules& mol, Field3D<double>& D_vap, double dt, SizeGrid& sizes) ;
         void operator() (Grid& g, Grid& g2D, Field3D<Prims1D>& W_d, Field<Prims1D>& W_g, Field<Prims>& W_g2D, double dt) ;
         double get_CFL_limit(const Grid& g, const Field3D<Prims1D>& W_d, const Field<Prims1D>& W_g) ;
 

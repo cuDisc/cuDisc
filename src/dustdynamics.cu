@@ -581,8 +581,10 @@ __global__ void _update_quants(GridRef g, Field3DRef<Quants> q_mids, Field3DRef<
     }
 }
 
-__global__ void _update_quants(GridRef g, Field3DRef<Quants> q_mids, Field3DRef<Quants> q, Field3DRef<Quants> q_mids_trac, Field3DRef<Quants> q_trac, double dt,
-                                        Field3DRef<Quants> fluxR, Field3DRef<Quants> fluxZ, Field3DRef<Quants> fluxR_trac, Field3DRef<Quants> fluxZ_trac) {
+// Dust and its ice tracers (one per species). The momentum of each dust size
+// is shared between the dust and all of its ice in proportion to their mass.
+__global__ void _update_quants(GridRef g, Field3DRef<Quants> q_mids, Field3DRef<Quants> q, Field4DRef<Quants> q_mids_trac, Field4DRef<Quants> q_trac, double dt,
+                                        Field3DRef<Quants> fluxR, Field3DRef<Quants> fluxZ, Field4DRef<Quants> fluxR_trac, Field4DRef<Quants> fluxZ_trac) {
     
     int iidx = threadIdx.z + blockIdx.z*blockDim.z ;
     int jidx = threadIdx.y + blockIdx.y*blockDim.y ;
@@ -591,6 +593,8 @@ __global__ void _update_quants(GridRef g, Field3DRef<Quants> q_mids, Field3DRef<
     int jstride = gridDim.y * blockDim.y ;
     int kstride = gridDim.x * blockDim.x ;
 
+    int Ns = q_trac.Ns ;
+
     for (int i=iidx+g.Nghost; i<g.NR+g.Nghost; i+=istride) {
         for (int j=jidx+g.Nghost; j<g.Nphi+g.Nghost; j+=jstride) { 
             for (int k=kidx; k<q.Nd; k+=kstride) {
@@ -598,9 +602,13 @@ __global__ void _update_quants(GridRef g, Field3DRef<Quants> q_mids, Field3DRef<
                             + (fluxZ(i,j,k).rho * g.area_Z(i,j) - fluxZ(i,j+1,k).rho * g.area_Z(i,j+1));
                 q_mids(i,j,k).rho = q(i,j,k).rho + (dt/g.volume(i,j))*df;
 
-                df = (fluxR_trac(i,j,k).rho * g.area_R(i,j) - fluxR_trac(i+1,j,k).rho * g.area_R(i+1,j)) 
-                            + (fluxZ_trac(i,j,k).rho * g.area_Z(i,j) - fluxZ_trac(i,j+1,k).rho * g.area_Z(i,j+1));
-                q_mids_trac(i,j,k).rho = q_trac(i,j,k).rho + (dt/g.volume(i,j))*df;
+                double rho_tot = q_mids(i,j,k).rho ;
+                for (int s=0; s<Ns; s++) {
+                    df = (fluxR_trac(i,j,s,k).rho * g.area_R(i,j) - fluxR_trac(i+1,j,s,k).rho * g.area_R(i+1,j)) 
+                                + (fluxZ_trac(i,j,s,k).rho * g.area_Z(i,j) - fluxZ_trac(i,j+1,s,k).rho * g.area_Z(i,j+1));
+                    q_mids_trac(i,j,s,k).rho = q_trac(i,j,s,k).rho + (dt/g.volume(i,j))*df;
+                    rho_tot += q_mids_trac(i,j,s,k).rho ;
+                }
 
                 double mom_tot;
                 
@@ -610,13 +618,16 @@ __global__ void _update_quants(GridRef g, Field3DRef<Quants> q_mids, Field3DRef<
 
                     mom_tot = q(i,j,k)[l] + (dt/g.volume(i,j))*df;
 
-                    df = (fluxR_trac(i,j,k)[l] * g.area_R(i,j) - fluxR_trac(i+1,j,k)[l] * g.area_R(i+1,j)) 
-                            + (fluxZ_trac(i,j,k)[l] * g.area_Z(i,j) - fluxZ_trac(i,j+1,k)[l] * g.area_Z(i,j+1));
+                    for (int s=0; s<Ns; s++) {
+                        df = (fluxR_trac(i,j,s,k)[l] * g.area_R(i,j) - fluxR_trac(i+1,j,s,k)[l] * g.area_R(i+1,j)) 
+                                + (fluxZ_trac(i,j,s,k)[l] * g.area_Z(i,j) - fluxZ_trac(i,j+1,s,k)[l] * g.area_Z(i,j+1));
 
-                    mom_tot += q_trac(i,j,k)[l] + (dt/g.volume(i,j))*df;
+                        mom_tot += q_trac(i,j,s,k)[l] + (dt/g.volume(i,j))*df;
+                    }
                     
-                    q_mids(i,j,k)[l] = mom_tot * q_mids(i,j,k).rho/(q_mids(i,j,k).rho+q_mids_trac(i,j,k).rho);
-                    q_mids_trac(i,j,k)[l] = mom_tot * q_mids_trac(i,j,k).rho/(q_mids(i,j,k).rho+q_mids_trac(i,j,k).rho);
+                    q_mids(i,j,k)[l] = mom_tot * q_mids(i,j,k).rho/rho_tot;
+                    for (int s=0; s<Ns; s++)
+                        q_mids_trac(i,j,s,k)[l] = mom_tot * q_mids_trac(i,j,s,k).rho/rho_tot;
                 }
             }
         }
@@ -725,7 +736,7 @@ __global__ void _initialize_active_cells(GridRef g, Field3DConstRef<Prims> w_dus
 
 // Specialisation for type double
 
-__global__ void _initialize_active_cells(GridRef g, FieldConstRef<double> w, FieldConstRef<Prims> w_gas, Field3DRef<int> active, double floor) {
+__global__ void _initialize_active_cells(GridRef g, Field3DConstRef<double> w, FieldConstRef<Prims> w_gas, Field3DRef<int> active, double floor) {
 
     int iidx = threadIdx.z + blockIdx.z*blockDim.z ;
     int jidx = threadIdx.y + blockIdx.y*blockDim.y ;
@@ -737,7 +748,7 @@ __global__ void _initialize_active_cells(GridRef g, FieldConstRef<double> w, Fie
     for (int i=iidx; i<g.NR+2*g.Nghost; i+=istride) {
         for (int j=jidx; j<g.Nphi+2*g.Nghost; j+=jstride) {
             for (int k=kidx; k<active.Nd; k+=kstride) {
-                active(i,j,k) = w(i,j) > (floor * w_gas(i,j).rho);
+                active(i,j,k) = w(i,j,k) > (floor * w_gas(i,j).rho);
             }
         }
     }
@@ -810,9 +821,9 @@ __global__ void _zero_inactive_fluxes(GridRef g, Field3DRef<Quants> fluxR, Field
 }
 
 void DustDynamics::donor_cell_update(
-        Grid& g, Field3D<Prims>& w, const Field<Prims>& w_gas,
-        Field3D<Quants>& q, Field3D<Quants>& fluxR, Field3D<Quants>& fluxZ,
-        Field3D<int>& active, dim3 blocks, dim3 threads)
+        Grid& g, Field3DRef<Prims> w, const Field<Prims>& w_gas,
+        Field3DRef<Quants> q, Field3DRef<Quants> fluxR, Field3DRef<Quants> fluxZ,
+        Field3DRef<int> active, dim3 blocks, dim3 threads)
 {
     set_dust_boundaries(g, w, _boundary, blocks, threads);
     _calc_conserved<<<blocks,threads>>>(g, q, w);
@@ -831,9 +842,9 @@ void DustDynamics::donor_cell_update(
 }
 
 void DustDynamics::van_leer_update(
-        Grid& g, Field3D<Prims>& w, const Field<Prims>& w_gas,
-        Field3D<Quants>& fluxR, Field3D<Quants>& fluxZ,
-        Field3D<int>& active, dim3 blocks, dim3 threads)
+        Grid& g, Field3DRef<Prims> w, const Field<Prims>& w_gas,
+        Field3DRef<Quants> fluxR, Field3DRef<Quants> fluxZ,
+        Field3DRef<int> active, dim3 blocks, dim3 threads)
 {
     set_dust_boundaries(g, w, _boundary, blocks, threads);
 
@@ -849,22 +860,30 @@ void DustDynamics::van_leer_update(
     check_CUDA_errors("_zero_inactive_fluxes") ;
 }
 
-template<bool apply_sources>
 void DustDynamics::update_quants_and_sources(Grid& g, Field3D<Prims>& w, Field3D<Quants>& q_mids, Field3D<Quants>& q, const Field<Prims>& w_gas,
                                             double dt, Field3D<Quants>& fluxR, Field3D<Quants>& fluxZ,
                                             Field3D<int>& active, dim3 blocks, dim3 threads) {
 
     _update_quants<<<blocks,threads>>>(g, q_mids, q, dt, fluxR, fluxZ);
     check_CUDA_errors("_update_quants") ;
-    if (apply_sources)
-        _sources.source_exp(g, w, q_mids, active, dt);
+    _sources.source_exp(g, w, q_mids, active, dt);
     _calc_prim<<<blocks,threads>>>(g, q_mids, w);
     check_CUDA_errors("_calc_prim") ; 
     _fix_negative_density<<<blocks,threads>>>(g, Field3DRef<Prims>(w), FieldConstRef<Prims>(w_gas), _floor);
     check_CUDA_errors("_fix_negative_density") ;
-    if (apply_sources)
-        _sources.source_imp(g, w, active, dt);
+    _sources.source_imp(g, w, active, dt);
 
+}
+
+void DustDynamics::update_quants(Grid& g, Field3DRef<Prims> w, Field3DRef<Quants> q_mids, Field3DRef<Quants> q, const Field<Prims>& w_gas,
+                                 double dt, Field3DRef<Quants> fluxR, Field3DRef<Quants> fluxZ, dim3 blocks, dim3 threads) {
+
+    _update_quants<<<blocks,threads>>>(g, q_mids, q, dt, fluxR, fluxZ);
+    check_CUDA_errors("_update_quants") ;
+    _calc_prim<<<blocks,threads>>>(g, q_mids, w);
+    check_CUDA_errors("_calc_prim") ; 
+    _fix_negative_density<<<blocks,threads>>>(g, w, FieldConstRef<Prims>(w_gas), _floor);
+    check_CUDA_errors("_fix_negative_density") ;
 }
 
 
@@ -976,22 +995,28 @@ void _compute_CFL_diff(GridRef g, Field3DConstRef<Prims> w, FieldConstRef<Prims>
         for (int j=jidx+g.Nghost; j<g.Nphi+g.Nghost; j+=jstride) {
             double CFL_k = 1e308;
 
-            if (!active_vap(i,j,0)) { continue; }
+            // Vapour (moves with the gas), if active in this cell for any
+            // species. The dust limits below apply regardless.
+            bool vap_active = false;
+            for (int s=0; s<active_vap.Nd; s++)
+                vap_active = vap_active || active_vap(i,j,s);
 
-            double dtR = abs(g.dRe(i)/w_gas(i,j).v_R);
-            double dtZ = abs(g.dZe(i,j)/w_gas(i,j).v_Z);
+            if (vap_active) {
+                double dtR = abs(g.dRe(i)/w_gas(i,j).v_R);
+                double dtZ = abs(g.dZe(i,j)/w_gas(i,j).v_Z);
 
-            double CFL_RZmin = min(dtR, dtZ);
-            CFL_k = min(CFL_k, CFL_adv*CFL_RZmin);
+                double CFL_RZmin = min(dtR, dtZ);
+                CFL_k = min(CFL_k, CFL_adv*CFL_RZmin);
 
-            if (D(i,j,0) != 0) {
-                dtR = abs(g.dRe(i)*g.dRe(i) * w_gas(i,j).rho / D(i,j,0));
-                dtZ = abs(g.dZe(i,j)*g.dZe(i,j) * w_gas(i,j).rho / D(i,j,0));
+                if (D(i,j,0) != 0) {
+                    dtR = abs(g.dRe(i)*g.dRe(i) * w_gas(i,j).rho / D(i,j,0));
+                    dtZ = abs(g.dZe(i,j)*g.dZe(i,j) * w_gas(i,j).rho / D(i,j,0));
 
-                CFL_RZmin = min(dtR, dtZ);
-                CFL_k = min(CFL_k, CFL_diff*CFL_RZmin);
+                    CFL_RZmin = min(dtR, dtZ);
+                    CFL_k = min(CFL_k, CFL_diff*CFL_RZmin);
+                }
             }
-            
+
             for (int k=0; k<w.Nd; k++) {
 
                 if (!active(i,j,k)) { continue; }
@@ -1046,7 +1071,23 @@ double DustDynamics::get_CFL_limit(const Grid& g, const Field3D<Prims>& w, const
     return dt;
 }
 
-double DustDynamics::get_CFL_limit(const Grid& g, const Field3D<Prims>& w, const Field<Prims>& w_gas, Molecule& mol) {
+void DustDynamics::ensure_active_vap(const Grid& g, Molecules& mol, const Field<Prims>& w_gas) {
+
+    int Ns = mol.num_species() ;
+    if (_active_vap && (*_active_vap).Nd == Ns)
+        return ;
+
+    _active_vap = std::make_unique<Field3D<int>>(g.NR+2*g.Nghost,
+                                                g.Nphi+2*g.Nghost,
+                                                Ns);
+    dim3 threads_vap = dust_threads(Ns) ;
+    dim3 blocks_vap = dust_blocks(g, Ns, threads_vap) ;
+
+    _initialize_active_cells<<<blocks_vap,threads_vap>>>(g, mol.vap, w_gas, *_active_vap, 1e-100*_floor);
+    check_CUDA_errors("initialize_active_cells") ;
+}
+
+double DustDynamics::get_CFL_limit(const Grid& g, const Field3D<Prims>& w, const Field<Prims>& w_gas, Molecules& mol) {
 
     dim3 threads(32,32) ;
     dim3 blocks((g.NR + 2*g.Nghost+31)/32,(g.Nphi + 2*g.Nghost+31)/32) ;
@@ -1064,16 +1105,7 @@ double DustDynamics::get_CFL_limit(const Grid& g, const Field3D<Prims>& w, const
         check_CUDA_errors("initialize_active_cells") ;
     }
 
-    if (!_active_vap) {
-        _active_vap = std::make_unique<Field3D<int>>(g.NR+2*g.Nghost,
-                                                    g.Nphi+2*g.Nghost,
-                                                    1);
-        dim3 threads_vap = dust_threads(1) ;
-        dim3 blocks_vap = dust_blocks(g, 1, threads_vap) ;
-
-        _initialize_active_cells<<<blocks_vap,threads_vap>>>(g, mol.vap, w_gas, *_active_vap, 1e-100*_floor);
-        check_CUDA_errors("initialize_active_cells") ;
-    }
+    ensure_active_vap(g, mol, w_gas) ;
 
     _compute_CFL_diff<<<blocks,threads>>>(g, w, w_gas, CFL_grid, _D, 
                                             *_active, *_active_vap, _CFL_adv, _CFL_diff);
@@ -1267,8 +1299,21 @@ void DustDynamics::enforce_floor_for_inactive(Grid& g, Field3D<Prims>& w_dust, c
 }
 
 // Ice-vapour dynamics
+//
+// The ice of each species is advected as a tracer of the dust: w_trac and
+// the tracer quantities are Field4Ds holding the dust's size bins for each
+// species. The fluxes are computed for each species on a view of that
+// species (so that the dust's D and active cells are used for each size), and
+// _update_quants shares the momentum of each dust size between the dust and
+// all of its ice. The vapours move with the gas.
 
-__global__ void _init_tracer_prims(GridRef g, Field3DRef<Prims> w, FieldConstRef<Prims> wg, Field3DRef<Prims> w_trac, Field3DRef<Prims> w_trac_vap, Field3DRef<double> tracers, MoleculeRef mol) {
+// View of entry s of each cell of f (e.g. one vapour species)
+template<typename T>
+static Field3DRef<T> entry(Field3D<T>& f, int s) {
+    return Field3DRef<T>(Field3DRef<T>(f), s, 1) ;
+}
+
+__global__ void _init_tracer_prims(GridRef g, Field3DRef<Prims> w, FieldConstRef<Prims> wg, Field4DRef<Prims> w_trac, Field3DRef<Prims> w_trac_vap, MoleculesRef mol) {
 
     int iidx = threadIdx.z + blockIdx.z*blockDim.z ;
     int jidx = threadIdx.y + blockIdx.y*blockDim.y ;
@@ -1280,22 +1325,24 @@ __global__ void _init_tracer_prims(GridRef g, Field3DRef<Prims> w, FieldConstRef
     for (int i=iidx; i<g.NR+2*g.Nghost; i+=istride) {
         for (int j=jidx; j<g.Nphi+2*g.Nghost; j+=jstride) {
 
-            // The vapour, once per cell
+            // The vapours, once per cell
             if (kidx == 0) {
-                w_trac_vap(i,j,0).rho = mol.vap(i,j);
+                for (int s=0; s<mol.Ns; s++) {
+                    w_trac_vap(i,j,s).rho = mol.vap(i,j,s);
 
-                for (int l=1; l<4; l++) {
-                    w_trac_vap(i,j,0)[l] = wg(i,j)[l];
+                    for (int l=1; l<4; l++) {
+                        w_trac_vap(i,j,s)[l] = wg(i,j)[l];
+                    }
                 }
             }
 
             for (int k=kidx; k<w.Nd; k+=kstride) {
-
-                w_trac(i,j,k).rho = tracers(i,j,k);
-                for (int l=1; l<4; l++) {
-                    w_trac(i,j,k)[l] = w(i,j,k)[l];
+                for (int s=0; s<mol.Ns; s++) {
+                    w_trac(i,j,s,k).rho = mol.ice(i,j,s,k);
+                    for (int l=1; l<4; l++) {
+                        w_trac(i,j,s,k)[l] = w(i,j,k)[l];
+                    }
                 }
-
             }
         }
     }
@@ -1350,7 +1397,7 @@ __global__ void _update_tracers(GridRef g, Field3DRef<Quants> w_trac, FieldConst
 
 }
 
-__global__ void _update_tracer_vap(GridRef g, Field3DRef<Prims> w_trac, MoleculeRef mol) {
+__global__ void _update_tracer_vap(GridRef g, Field3DRef<Prims> w_trac, MoleculesRef mol) {
 
     int iidx = threadIdx.x + blockIdx.x*blockDim.x ;
     int jidx = threadIdx.y + blockIdx.y*blockDim.y ;
@@ -1359,14 +1406,15 @@ __global__ void _update_tracer_vap(GridRef g, Field3DRef<Prims> w_trac, Molecule
 
     for (int i=iidx+g.Nghost; i<g.NR+g.Nghost; i+=istride) {
         for (int j=jidx+g.Nghost; j<g.Nphi+g.Nghost; j+=jstride) {
-
-            mol.vap(i,j) = w_trac(i,j,0).rho;
+            for (int s=0; s<mol.Ns; s++) {
+                mol.vap(i,j,s) = w_trac(i,j,s).rho;
+            }
         }
     }
 
 }
 
-__global__ void _copy_dust_vels(GridRef g, Field3DRef<Prims> wd, Field3DRef<Prims> wtrac, Field3DRef<Quants> qtrac) {
+__global__ void _copy_dust_vels(GridRef g, Field3DRef<Prims> wd, Field4DRef<Prims> wtrac, Field4DRef<Quants> qtrac) {
 
     int iidx = threadIdx.z + blockIdx.z*blockDim.z ;
     int jidx = threadIdx.y + blockIdx.y*blockDim.y ;
@@ -1378,60 +1426,73 @@ __global__ void _copy_dust_vels(GridRef g, Field3DRef<Prims> wd, Field3DRef<Prim
     for (int i=iidx; i<g.NR+2*g.Nghost; i+=istride) {
         for (int j=jidx; j<g.Nphi+2*g.Nghost; j+=jstride) {   
             for (int k=kidx; k<wd.Nd; k+=kstride) {
-
-                wtrac(i,j,k).rho = qtrac(i,j,k).rho;
-                for (int l=1; l<4; l++) {
-                    wtrac(i,j,k)[l] = wd(i,j,k)[l];
+                for (int s=0; s<wtrac.Ns; s++) {
+                    wtrac(i,j,s,k).rho = qtrac(i,j,s,k).rho;
+                    for (int l=1; l<4; l++) {
+                        wtrac(i,j,s,k)[l] = wd(i,j,k)[l];
+                    }
                 }
             }
         }
     }
 }
 
-void DustDynamics::operator() (Grid& g, Field3D<Prims>& w_dust, const Field<Prims>& w_gas, double dt, Molecule& mol, SizeGrid& sizes) {
+void DustDynamics::operator() (Grid& g, Field3D<Prims>& w_dust, const Field<Prims>& w_gas, double dt, Molecules& mol, SizeGrid& sizes) {
 
     if (g.Nghost < 2)
         throw std::invalid_argument("Dust dynamics requires at least 2 ghost cells") ;
+    if (mol.num_dust() != w_dust.Nd)
+        throw std::invalid_argument("DustDynamics: the molecules must have the number of grain sizes of the dust") ;
 
-    Field3D<Quants> q_mids = Field3D<Quants>(g.NR+2*g.Nghost, g.Nphi+2*g.Nghost, w_dust.Nd);
-    Field3D<Quants> q = Field3D<Quants>(g.NR+2*g.Nghost, g.Nphi+2*g.Nghost, w_dust.Nd);
-    Field3D<Quants> q_mids_trac = Field3D<Quants>(g.NR+2*g.Nghost, g.Nphi+2*g.Nghost, w_dust.Nd);
-    Field3D<Quants> q_trac = Field3D<Quants>(g.NR+2*g.Nghost, g.Nphi+2*g.Nghost, w_dust.Nd);
+    int Nd = w_dust.Nd, Ns = mol.num_species() ;
 
-    Field3D<Quants> fluxR = Field3D<Quants>(g.NR+2*g.Nghost, g.Nphi+2*g.Nghost, w_dust.Nd);
-    Field3D<Quants> fluxZ = Field3D<Quants>(g.NR+2*g.Nghost, g.Nphi+2*g.Nghost, w_dust.Nd);
-    Field3D<Quants> fluxR_trac = Field3D<Quants>(g.NR+2*g.Nghost, g.Nphi+2*g.Nghost, w_dust.Nd);
-    Field3D<Quants> fluxZ_trac = Field3D<Quants>(g.NR+2*g.Nghost, g.Nphi+2*g.Nghost, w_dust.Nd);
+    Field3D<Quants> q_mids = Field3D<Quants>(g.NR+2*g.Nghost, g.Nphi+2*g.Nghost, Nd);
+    Field3D<Quants> q = Field3D<Quants>(g.NR+2*g.Nghost, g.Nphi+2*g.Nghost, Nd);
+    Field4D<Quants> q_mids_trac = create_field4D<Quants>(g, Ns, Nd);
+    Field4D<Quants> q_trac = create_field4D<Quants>(g, Ns, Nd);
 
-    dim3 threads = dust_threads(q.Nd) ;
-    dim3 blocks = dust_blocks(g, q.Nd, threads) ;
+    Field3D<Quants> fluxR = Field3D<Quants>(g.NR+2*g.Nghost, g.Nphi+2*g.Nghost, Nd);
+    Field3D<Quants> fluxZ = Field3D<Quants>(g.NR+2*g.Nghost, g.Nphi+2*g.Nghost, Nd);
+    Field4D<Quants> fluxR_trac = create_field4D<Quants>(g, Ns, Nd);
+    Field4D<Quants> fluxZ_trac = create_field4D<Quants>(g, Ns, Nd);
+
+    dim3 threads = dust_threads(Nd) ;
+    dim3 blocks = dust_blocks(g, Nd, threads) ;
+
+    // All the tracers at once
+    dim3 threads_trac = dust_threads(Ns*Nd) ;
+    dim3 blocks_trac = dust_blocks(g, Ns*Nd, threads_trac) ;
 
     dim3 threads2D(32,32,1) ;
     dim3 blocks2D((g.NR + 2*g.Nghost+31)/32,(g.Nphi + 2*g.Nghost+31)/32,1) ;
 
+    // One vapour species, or all of them
     dim3 threads_vap = dust_threads(1) ;
     dim3 blocks_vap = dust_blocks(g, 1, threads_vap) ;
+    dim3 threads_vaps = dust_threads(Ns) ;
+    dim3 blocks_vaps = dust_blocks(g, Ns, threads_vaps) ;
 
     // Initialise tracers
 
-    Field3D<Prims> w_trac = create_field3D<Prims>(g, w_dust.Nd);
-    Field3D<Prims> w_trac_vap = create_field3D<Prims>(g, 1);
-    _init_tracer_prims<<<blocks,threads>>>(g, w_dust, w_gas, w_trac, w_trac_vap, mol.ice, mol);
+    Field4D<Prims> w_trac = create_field4D<Prims>(g, Ns, Nd);
+    Field3D<Prims> w_trac_vap = create_field3D<Prims>(g, Ns);
+    _init_tracer_prims<<<blocks,threads>>>(g, w_dust, w_gas, w_trac, w_trac_vap, mol);
     check_CUDA_errors("_init_tracer_prims") ;
 
     if (!_active) {
         _active = std::make_unique<Field3D<int>>(g.NR+2*g.Nghost,
                                                   g.Nphi+2*g.Nghost,
-                                                  w_dust.Nd);
+                                                  Nd);
         _initialize_active_cells<<<blocks,threads>>>(g, w_dust, w_gas, *_active, _floor);
         check_CUDA_errors("initialize_active_cells") ;
     }
     Field3D<int>& active = *_active;
 
-    // Donor-cell stage for dust and tracer
+    // Donor-cell stage for dust and tracers
 
     donor_cell_update(g, w_dust, w_gas, q, fluxR, fluxZ, active, blocks, threads);
-    donor_cell_update(g, w_trac, w_gas, q_trac, fluxR_trac, fluxZ_trac, active, blocks, threads);
+    for (int s=0; s<Ns; s++)
+        donor_cell_update(g, w_trac.species(s), w_gas, q_trac.species(s), fluxR_trac.species(s), fluxZ_trac.species(s), active, blocks, threads);
 
     // Update quantities a half time step and and source terms.
 
@@ -1445,13 +1506,13 @@ void DustDynamics::operator() (Grid& g, Field3D<Prims>& w_dust, const Field<Prim
     check_CUDA_errors("_calc_prim") ; 
     _fix_negative_density<<<blocks,threads>>>(g, Field3DRef<Prims>(w_dust), FieldConstRef<Prims>(w_gas), _floor);
     check_CUDA_errors("_fix_negative_density") ;
-    _fix_negative_density<<<blocks,threads>>>(g, Field3DRef<Quants>(q_mids_trac), FieldConstRef<Prims>(w_gas), 1e-100*_floor);
+    _fix_negative_density<<<blocks_trac,threads_trac>>>(g, Field3DRef<Quants>(q_mids_trac.flat()), FieldConstRef<Prims>(w_gas), 1e-100*_floor);
     check_CUDA_errors("_fix_negative_density") ;
 
     // Update sizegrid for half-time densities (after flooring), before the
     // implicit drag needs t_stop
 
-    sizes.update_sizes(w_gas, w_dust, q_mids_trac);
+    sizes.update_sizes(w_gas, w_dust, q_mids_trac.flat());
 
     _sources.source_imp(g, w_dust, active, dt/2.);
     
@@ -1461,13 +1522,14 @@ void DustDynamics::operator() (Grid& g, Field3D<Prims>& w_dust, const Field<Prim
     _copy_dust_vels<<<blocks,threads>>>(g, w_dust, w_trac, q_mids_trac);
     check_CUDA_errors("_copy_dust_vels") ; 
 
-    _fix_negative_density<<<blocks,threads>>>(g, Field3DRef<Prims>(w_trac), FieldConstRef<Prims>(w_gas), 1e-100*_floor);
+    _fix_negative_density<<<blocks_trac,threads_trac>>>(g, Field3DRef<Prims>(w_trac.flat()), FieldConstRef<Prims>(w_gas), 1e-100*_floor);
     check_CUDA_errors("_fix_negative_density") ;
 
-    // Van Leer stage for dust and tracer
+    // Van Leer stage for dust and tracers
 
     van_leer_update(g, w_dust, w_gas, fluxR, fluxZ, active, blocks, threads);
-    van_leer_update(g, w_trac, w_gas, fluxR_trac, fluxZ_trac, active, blocks, threads);
+    for (int s=0; s<Ns; s++)
+        van_leer_update(g, w_trac.species(s), w_gas, fluxR_trac.species(s), fluxZ_trac.species(s), active, blocks, threads);
 
     // Update tracer quantities a full time step
 
@@ -1481,19 +1543,19 @@ void DustDynamics::operator() (Grid& g, Field3D<Prims>& w_dust, const Field<Prim
     check_CUDA_errors("_calc_prim") ; 
     _fix_negative_density<<<blocks,threads>>>(g, Field3DRef<Prims>(w_dust), FieldConstRef<Prims>(w_gas), _floor);
     check_CUDA_errors("_fix_negative_density") ;
-    _fix_negative_density<<<blocks,threads>>>(g, Field3DRef<Quants>(q_mids_trac), FieldConstRef<Prims>(w_gas), 1e-100*_floor);
+    _fix_negative_density<<<blocks_trac,threads_trac>>>(g, Field3DRef<Quants>(q_mids_trac.flat()), FieldConstRef<Prims>(w_gas), 1e-100*_floor);
     check_CUDA_errors("_fix_negative_density") ;
 
     // Update sizegrid for full-time densities (after flooring), before the
     // implicit drag needs t_stop
 
-    sizes.update_sizes(w_gas, w_dust, q_mids_trac);
+    sizes.update_sizes(w_gas, w_dust, q_mids_trac.flat());
 
     _sources.source_imp(g, w_dust, active, dt);
 
     // Update tracers
 
-    _update_tracers<<<blocks,threads>>>(g, q_mids_trac, w_gas, mol.ice, 1e-100*_floor);
+    _update_tracers<<<blocks_trac,threads_trac>>>(g, q_mids_trac.flat(), w_gas, mol.ice.flat(), 1e-100*_floor);
     check_CUDA_errors("_update_tracers") ;
 
     constexpr double reactivation_factor = 1.1;
@@ -1501,35 +1563,33 @@ void DustDynamics::operator() (Grid& g, Field3D<Prims>& w_dust, const Field<Prim
                                              _floor, reactivation_factor);
     check_CUDA_errors("_update_active_cells") ;
 
-    // Vap update
+    // Vapour update, one species at a time
 
-    Field3D<Quants> q_mids_vap = Field3D<Quants>(g.NR+2*g.Nghost, g.Nphi+2*g.Nghost, 1);
-    Field3D<Quants> q_vap = Field3D<Quants>(g.NR+2*g.Nghost, g.Nphi+2*g.Nghost, 1);
+    Field3D<Quants> q_mids_vap = Field3D<Quants>(g.NR+2*g.Nghost, g.Nphi+2*g.Nghost, Ns);
+    Field3D<Quants> q_vap = Field3D<Quants>(g.NR+2*g.Nghost, g.Nphi+2*g.Nghost, Ns);
 
-    Field3D<Quants> fluxZ_vap = Field3D<Quants>(g.NR+2*g.Nghost, g.Nphi+2*g.Nghost, 1);
-    Field3D<Quants> fluxR_vap = Field3D<Quants>(g.NR+2*g.Nghost, g.Nphi+2*g.Nghost, 1);
+    Field3D<Quants> fluxZ_vap = Field3D<Quants>(g.NR+2*g.Nghost, g.Nphi+2*g.Nghost, Ns);
+    Field3D<Quants> fluxR_vap = Field3D<Quants>(g.NR+2*g.Nghost, g.Nphi+2*g.Nghost, Ns);
 
-    if (!_active_vap) {
-        _active_vap = std::make_unique<Field3D<int>>(g.NR+2*g.Nghost,
-                                                    g.Nphi+2*g.Nghost,
-                                                    1);
-        _initialize_active_cells<<<blocks_vap,threads_vap>>>(g, w_trac_vap, w_gas, *_active_vap, 1e-100*_floor);
-        check_CUDA_errors("initialize_active_cells") ;
-    }
+    ensure_active_vap(g, mol, w_gas) ;
     Field3D<int>& active_vap = *_active_vap;
 
-    donor_cell_update(g, w_trac_vap, w_gas, q_vap, fluxR_vap, fluxZ_vap, active_vap, blocks_vap, threads_vap);
+    for (int s=0; s<Ns; s++) {
+        Field3DRef<Prims> w_s = entry(w_trac_vap, s) ;
 
-    update_quants_and_sources<false>(g, w_trac_vap, q_mids_vap, q_vap, w_gas, 0.5*dt, fluxR_vap, fluxZ_vap, active_vap, blocks_vap, threads_vap);
+        donor_cell_update(g, w_s, w_gas, entry(q_vap, s), entry(fluxR_vap, s), entry(fluxZ_vap, s), entry(active_vap, s), blocks_vap, threads_vap);
 
-    van_leer_update(g, w_trac_vap, w_gas, fluxR_vap, fluxZ_vap, active_vap, blocks_vap, threads_vap);
+        update_quants(g, w_s, entry(q_mids_vap, s), entry(q_vap, s), w_gas, 0.5*dt, entry(fluxR_vap, s), entry(fluxZ_vap, s), blocks_vap, threads_vap);
 
-    update_quants_and_sources<false>(g, w_trac_vap, q_mids_vap, q_vap, w_gas, dt, fluxR_vap, fluxZ_vap, active_vap, blocks_vap, threads_vap);
+        van_leer_update(g, w_s, w_gas, entry(fluxR_vap, s), entry(fluxZ_vap, s), entry(active_vap, s), blocks_vap, threads_vap);
+
+        update_quants(g, w_s, entry(q_mids_vap, s), entry(q_vap, s), w_gas, dt, entry(fluxR_vap, s), entry(fluxZ_vap, s), blocks_vap, threads_vap);
+    }
 
     _update_tracer_vap<<<blocks2D, threads2D>>>(g, w_trac_vap, mol);
     check_CUDA_errors("_update_tracer_vap") ;
 
-    _update_active_cells<<<blocks_vap,threads_vap>>>(g, w_trac_vap, w_gas, active_vap,
+    _update_active_cells<<<blocks_vaps,threads_vaps>>>(g, w_trac_vap, w_gas, active_vap,
                                              1e-100*_floor, reactivation_factor);
     check_CUDA_errors("_update_active_cells") ;
 }

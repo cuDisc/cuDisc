@@ -164,7 +164,7 @@ __global__ void _wg_from_rho(GridRef g, FieldRef<double> rho, FieldRef<Prims> w_
 
 }
 
-__global__ void _wg_from_rho(GridRef g, FieldRef<double> rho, FieldRef<Prims> w_g, double gasfloor, MoleculeRef mol) {
+__global__ void _wg_from_rho(GridRef g, FieldRef<double> rho, FieldRef<Prims> w_g, double gasfloor, MoleculesRef mol) {
 
     int iidx = threadIdx.x + blockIdx.x*blockDim.x ;
     int jidx = threadIdx.y + blockIdx.y*blockDim.y ;
@@ -173,7 +173,8 @@ __global__ void _wg_from_rho(GridRef g, FieldRef<double> rho, FieldRef<Prims> w_
 
     for (int i=iidx; i<g.NR+2*g.Nghost; i+=istride) {
         for (int j=jidx; j<g.Nphi+2*g.Nghost; j+=jstride) { 
-            mol.vap(i,j) *= (rho(i,j) + gasfloor) / w_g(i,j).rho;
+            for (int s=0; s<mol.Ns; s++)
+                mol.vap(i,j,s) *= (rho(i,j) + gasfloor) / w_g(i,j).rho;
             w_g(i,j).rho = rho(i,j) + gasfloor;
         }
     }
@@ -372,7 +373,24 @@ void _calc_Sigma(GridRef g, FieldRef<Prims> rho, FieldRef<double> Sig, double ga
 }
 
 __global__
-void _calc_rho_vap(GridRef g, FieldRef<Prims> w_g, FieldRef<double> Sig, FieldRef<double> vap, double gas_floor, double floor) {
+void _calc_Sigma(GridRef g, Field3DConstRef<double> rho, FieldRef<double> Sig, double gasfloor) {
+
+    int iidx = threadIdx.x + blockIdx.x*blockDim.x ;
+    int jidx = threadIdx.y + blockIdx.y*blockDim.y ;
+    int istride = gridDim.x * blockDim.x ;
+    int jstride = gridDim.y * blockDim.y ;
+
+    for (int i=iidx+g.Nghost; i<g.NR+g.Nghost; i+=istride) {
+        for (int j=jidx+g.Nghost; j<g.Nphi+g.Nghost; j+=jstride) {
+
+            Sig(i,g.Nphi+2*g.Nghost-1-j) = rho(i,j,0)*g.dZe(i,j);
+
+        }
+    }
+}
+
+__global__
+void _calc_rho_vap(GridRef g, FieldRef<Prims> w_g, FieldRef<double> Sig, Field3DRef<double> vap, double gas_floor, double floor) {
 
     int iidx = threadIdx.x + blockIdx.x*blockDim.x ;
     int istride = gridDim.x * blockDim.x ;
@@ -381,10 +399,10 @@ void _calc_rho_vap(GridRef g, FieldRef<Prims> w_g, FieldRef<double> Sig, FieldRe
         for (int j=g.Nghost; j<g.Nphi+g.Nghost; j++) {
 
             if (w_g(i,j).rho <= gas_floor) {
-                vap(i,j) = 1e-100*floor*w_g(i,j).rho;
+                vap(i,j,0) = 1e-100*floor*w_g(i,j).rho;
             }
             else {
-                vap(i,j) = max((Sig(i,g.Nphi+2*g.Nghost-1-j)-Sig(i,g.Nphi+2*g.Nghost-1-(j+1)))/g.dZe(i,j),1e-100*floor*w_g(i,j).rho);
+                vap(i,j,0) = max((Sig(i,g.Nphi+2*g.Nghost-1-j)-Sig(i,g.Nphi+2*g.Nghost-1-(j+1)))/g.dZe(i,j),1e-100*floor*w_g(i,j).rho);
             }
 
         }
@@ -392,23 +410,55 @@ void _calc_rho_vap(GridRef g, FieldRef<Prims> w_g, FieldRef<double> Sig, FieldRe
 }
 
 __global__
-void _renormalise_vap(GridRef g, FieldRef<double> Sig, FieldRef<double> vap) {
+void _renormalise_vap(GridRef g, FieldRef<double> Sig, Field3DRef<double> vap) {
     int iidx = threadIdx.x + blockIdx.x*blockDim.x ;
     int istride = gridDim.x * blockDim.x ;
 
     for (int i=iidx+g.Nghost; i<g.NR+g.Nghost; i+=istride) {
         double Sig_temp=0;
         for (int j=g.Nghost; j<g.Nphi+g.Nghost; j++) {
-            Sig_temp += vap(i,j)*g.dZe(i,j);
+            Sig_temp += vap(i,j,0)*g.dZe(i,j);
         }
         for (int j=g.Nghost; j<g.Nphi+g.Nghost; j++) {
-            vap(i,j) *= Sig(i,g.Nphi+2*g.Nghost-1)/Sig_temp;
+            vap(i,j,0) *= Sig(i,g.Nphi+2*g.Nghost-1)/Sig_temp;
         }
     }
 }
 
+/* _remap_vapour
+ *
+ * Moves each vapour with the gas when the gas density changes from the
+ * column densities SigmaZ0 to SigmaZ (cumulative from the surface): the
+ * vapour keeps its cumulative column density at a given gas column density,
+ * and its total column density is unchanged.
+ */
+static void _remap_vapour(const Grid& g, Field<Prims>& w_g, Field<double>& SigmaZ0, Field<double>& SigmaZ, Molecules& mol, 
+                          double gasfloor, double floor, dim3 blocks, dim3 threads) {
+
+    Field<double> SigmaVapZ0 = create_field<double>(g);
+    Field<double> SigmaVapZ1 = create_field<double>(g);
+
+    for (int s=0; s<mol.num_species(); s++) {
+        Field3DRef<double> vap(Field3DRef<double>(mol.vap), s, 1) ;
+
+        set_all(g, SigmaVapZ0, 0.);
+        set_all(g, SigmaVapZ1, 0.);
+        _calc_Sigma<<<blocks,threads>>>(g, vap, SigmaVapZ0, gasfloor);
+        check_CUDA_errors("_calc_Sigma");
+        Reduction::scan_Z_sum(g, SigmaVapZ0);
+
+        _calc_Sigvap_new<<<blocks,threads>>>(g, SigmaZ0, SigmaZ, SigmaVapZ0, SigmaVapZ1);
+        check_CUDA_errors("_calc_Sigvap_new");
+
+        _calc_rho_vap<<<1,1024>>>(g, w_g, SigmaVapZ1, vap, gasfloor, floor);
+        check_CUDA_errors("_calc_rho_vap");
+        _renormalise_vap<<<1,1024>>>(g, SigmaVapZ0, vap);
+        check_CUDA_errors("_renormalise_vap");
+    }
+}
+
 void compute_hydrostatic_equilibrium(const Star& star, const Grid& g, Field<Prims>& w_g, 
-                                     const Field<double>& cs2, const CudaArray<double>& Sigma, Molecule& mol, double gasfloor, double floor) {
+                                     const Field<double>& cs2, const CudaArray<double>& Sigma, Molecules& mol, double gasfloor, double floor) {
     
     Field<double> rho = create_field<double>(g);
     
@@ -455,21 +505,7 @@ void compute_hydrostatic_equilibrium(const Star& star, const Grid& g, Field<Prim
     check_CUDA_errors("_calc_Sigma");
     Reduction::scan_Z_sum(g, SigmaZ);
 
-    Field<double> SigmaVapZ0 = create_field<double>(g);
-    Field<double> SigmaVapZ1 = create_field<double>(g);
-    set_all(g, SigmaVapZ0, 0.);
-    set_all(g, SigmaVapZ1, 0.);
-    _calc_Sigma<<<blocks,threads>>>(g, mol.vap, SigmaVapZ0, gasfloor);
-    check_CUDA_errors("_calc_Sigma");
-    Reduction::scan_Z_sum(g, SigmaVapZ0);
-
-    _calc_Sigvap_new<<<blocks,threads>>>(g, SigmaZ0, SigmaZ, SigmaVapZ0, SigmaVapZ1);
-    check_CUDA_errors("_calc_Sigvap_new");
-
-    _calc_rho_vap<<<1,1024>>>(g, w_g, SigmaVapZ1, mol.vap, gasfloor, floor);
-    check_CUDA_errors("_calc_rho_vap");
-    _renormalise_vap<<<1,1024>>>(g, SigmaVapZ0, mol.vap);
-    check_CUDA_errors("_renormalise_vap");
+    _remap_vapour(g, w_g, SigmaZ0, SigmaZ, mol, gasfloor, floor, blocks, threads);
 }
 
 
@@ -484,8 +520,10 @@ __global__ void _unfloor_dustice(GridRef g, FieldRef<Prims> w_g, Field3DRef<Prim
 
     for (int i=iidx; i<g.NR+2*g.Nghost; i+=istride) {
         for (int j=jidx; j<g.Nphi+2*g.Nghost; j+=jstride) { 
-            for (int k=kidx; k<w_d.Nd; k+=kstride) {
-                w_d(i,j,k).rho -= floor*w_g(i,j).rho;
+            // ice holds the size bins of w_d for each species in turn
+            for (int k=kidx; k<ice.Nd; k+=kstride) {
+                if (k < w_d.Nd)
+                    w_d(i,j,k).rho -= floor*w_g(i,j).rho;
                 ice(i,j,k) -= 1e-100*floor*w_g(i,j).rho;   
             }
         }
@@ -503,8 +541,10 @@ __global__ void _refloor_dustice(GridRef g, FieldRef<Prims> w_g, Field3DRef<Prim
 
     for (int i=iidx; i<g.NR+2*g.Nghost; i+=istride) {
         for (int j=jidx; j<g.Nphi+2*g.Nghost; j+=jstride) { 
-            for (int k=kidx; k<w_d.Nd; k+=kstride) {
-                w_d(i,j,k).rho += floor*w_g(i,j).rho;
+            // ice holds the size bins of w_d for each species in turn
+            for (int k=kidx; k<ice.Nd; k+=kstride) {
+                if (k < w_d.Nd)
+                    w_d(i,j,k).rho += floor*w_g(i,j).rho;
                 ice(i,j,k) += 1e-100*floor*w_g(i,j).rho;
             }
         }
@@ -513,7 +553,7 @@ __global__ void _refloor_dustice(GridRef g, FieldRef<Prims> w_g, Field3DRef<Prim
 }
 
 void compute_hydrostatic_equilibrium(const Star& star, const Grid& g, Field<Prims>& w_g, const Field<double>& cs2, 
-                                     const CudaArray<double>& Sigma, Field3D<Prims>& w_d, Molecule& mol, double gasfloor, double floor) {
+                                     const CudaArray<double>& Sigma, Field3D<Prims>& w_d, Molecules& mol, double gasfloor, double floor) {
     
     Field<double> rho = create_field<double>(g);
     
@@ -521,9 +561,9 @@ void compute_hydrostatic_equilibrium(const Star& star, const Grid& g, Field<Prim
     dim3 blocks((g.NR+2*g.Nghost+31)/32, (g.Nphi+2*g.Nghost+31)/32 );
 
     dim3 threads3D(32,16,2);
-    dim3 blocks3D((g.NR+2*g.Nghost+31)/32, (g.Nphi+2*g.Nghost+15)/16, (w_d.Nd+1)/2);
+    dim3 blocks3D((g.NR+2*g.Nghost+31)/32, (g.Nphi+2*g.Nghost+15)/16, (mol.ice.flat().Nd+1)/2);
 
-    _unfloor_dustice<<<blocks3D,threads3D>>>(g, w_g, w_d, mol.ice, floor);
+    _unfloor_dustice<<<blocks3D,threads3D>>>(g, w_g, w_d, mol.ice.flat(), floor);
     check_CUDA_errors("_unfloor_dustice");
 
     _rho_from_wg<<<blocks,threads>>>(g, rho, w_g, gasfloor);
@@ -562,7 +602,7 @@ void compute_hydrostatic_equilibrium(const Star& star, const Grid& g, Field<Prim
     normalize_density(g, rho, Sigma, norm) ;
     _wg_from_rho<<<blocks,threads>>>(g, rho, w_g, gasfloor); 
     check_CUDA_errors("_wg_from_rho");
-    _refloor_dustice<<<blocks3D,threads3D>>>(g, w_g, w_d, mol.ice, floor);
+    _refloor_dustice<<<blocks3D,threads3D>>>(g, w_g, w_d, mol.ice.flat(), floor);
     check_CUDA_errors("_refloor_dustice"); 
 
     Field<double> SigmaZ = create_field<double>(g);
@@ -571,20 +611,6 @@ void compute_hydrostatic_equilibrium(const Star& star, const Grid& g, Field<Prim
     check_CUDA_errors("_calc_Sigma");
     Reduction::scan_Z_sum(g, SigmaZ);
 
-    Field<double> SigmaVapZ0 = create_field<double>(g);
-    Field<double> SigmaVapZ1 = create_field<double>(g);
-    set_all(g, SigmaVapZ0, 0.);
-    set_all(g, SigmaVapZ1, 0.);
-    _calc_Sigma<<<blocks,threads>>>(g, mol.vap, SigmaVapZ0, gasfloor);
-    check_CUDA_errors("_calc_Sigma");
-    Reduction::scan_Z_sum(g, SigmaVapZ0);
-
-    _calc_Sigvap_new<<<blocks,threads>>>(g, SigmaZ0, SigmaZ, SigmaVapZ0, SigmaVapZ1);
-    check_CUDA_errors("_calc_Sigvap_new");
-
-    _calc_rho_vap<<<1,1024>>>(g, w_g, SigmaVapZ1, mol.vap, gasfloor, floor);
-    check_CUDA_errors("_calc_rho_vap");
-    _renormalise_vap<<<1,1024>>>(g, SigmaVapZ0, mol.vap);
-    check_CUDA_errors("_renormalise_vap");
+    _remap_vapour(g, w_g, SigmaZ0, SigmaZ, mol, gasfloor, floor, blocks, threads);
 }
 

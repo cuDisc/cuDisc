@@ -30,6 +30,18 @@ struct CompRef {
     CompRef(Comp& comp) : dens(comp.dens), mf(comp.mf), opt(comp.opt.get()) {}
 };
 
+// Optical constants and density of one ice species, for mixing the ice
+// species separately (see CuzziOpacs::set_ice_components)
+struct IceOptRef {
+    double dens;
+    RefIndx* opt;
+};
+
+struct IceOptComps {
+    int n = 0;   // 0: all ice species are mixed as the last component of the mix
+    IceOptRef c[MAX_ICE_SPECIES];
+};
+
 // class GrainComp {
 
 //     public:
@@ -156,6 +168,32 @@ class CuzziOpacs {
             por = _por;
         }
 
+        /* Ice composition used by calculate_total_rhokappa.
+         *
+         * By default all the ice (of every species) is mixed as the last
+         * component of the mix, with its mass fraction set by the total ice.
+         * set_ice_components instead mixes the ice of each species s with
+         * the optical constants and density of ices[s] (in the order of the
+         * species in Molecules), replacing the last component of the mix. The
+         * Comps must outlive the opacities (e.g. use members of comp).
+         * set_ice_components({}) goes back to the default.
+         */
+        void set_ice_components(const std::vector<Comp*>& ices) {
+            if (ices.size() > MAX_ICE_SPECIES)
+                throw std::invalid_argument("CuzziOpacs::set_ice_components: too many ice species") ;
+            _ices.n = (int) ices.size() ;
+            for (int s=0; s<_ices.n; s++)
+                _ices.c[s] = IceOptRef{ices[s]->dens, ices[s]->opt.get()} ;
+        }
+
+        // The ice components for the species of mol
+        IceOptComps ice_components(const Molecules& mol) const {
+            if (_ices.n > 0 && _ices.n != mol.num_species())
+                throw std::invalid_argument("CuzziOpacs: the number of ice components (set_ice_components) "
+                                            "does not match the number of ice species") ;
+            return _ices ;
+        }
+
         void calc_opacs(SizeGrid& sizes, double por=0.);
         void calc_mie_opacs(SizeGrid& sizes, double por=0.);
         
@@ -209,6 +247,7 @@ class CuzziOpacs {
         void write_interp(std::filesystem::path filename) const; 
 
     private:
+        IceOptComps _ices;
         std::string _filename;
         CudaArray<double> a_ptr;
         CudaArray<double> lam_ptr;
@@ -287,13 +326,13 @@ class CuzziOpacs {
 
 // template<typename T>
 void calculate_total_rhokappa(Grid& g, SizeGrid& sizes, Field3D<Prims>& qd, Field<Prims>& wg, Field<double>& rho_tot, CuzziOpacs<DSHARPwCOComp>& opacs,
-                                    Field3D<double>& rhokappa_abs, Field3D<double>& rhokappa_sca, Molecule& mol);
+                                    Field3D<double>& rhokappa_abs, Field3D<double>& rhokappa_sca, Molecules& mol);
 void calculate_total_rhokappa(Grid& g, SizeGrid& sizes, Field3D<Prims>& qd, Field<Prims>& wg, Field<double>& rho_tot, CuzziOpacs<DSHARPComp>& opacs,
-                                    Field3D<double>& rhokappa_abs, Field3D<double>& rhokappa_sca, Molecule& mol);
+                                    Field3D<double>& rhokappa_abs, Field3D<double>& rhokappa_sca, Molecules& mol);
 void calculate_total_rhokappa(Grid& g, Grid& g_in, SizeGrid& sizes, Field3D<double>& rho_d, Field<Prims>& wg, Field<double>& rho_tot, CuzziOpacs<DSHARPwCOComp>& opacs,
-                                    Field3D<double>& rhokappa_abs, Field3D<double>& rhokappa_sca, Molecule& mol);
+                                    Field3D<double>& rhokappa_abs, Field3D<double>& rhokappa_sca, Molecules& mol);
 void calculate_total_rhokappa(Grid& g, Grid& g_in, SizeGrid& sizes, Field3D<double>& rho_d, Field<Prims>& wg, Field<double>& rho_tot, CuzziOpacs<DSHARPComp>& opacs,
-                                    Field3D<double>& rhokappa_abs, Field3D<double>& rhokappa_sca, Molecule& mol);
+                                    Field3D<double>& rhokappa_abs, Field3D<double>& rhokappa_sca, Molecules& mol);
 
 // class CuzziOpacs<DSHARPComp>;
 

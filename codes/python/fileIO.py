@@ -255,9 +255,25 @@ class CuDiscModel:
         """Whether the simulation wrote the grain properties (grain_props_*.dat)"""
         return os.path.exists(os.path.join(self.sim_dir, 'grain_props_0.dat'))
 
-    def has_molecules(self):
-        """Whether the simulation wrote molecule data (mol_*.dat)"""
-        return os.path.exists(os.path.join(self.sim_dir, 'mol_0.dat'))
+    def has_molecules(self, species=None):
+        """Whether the simulation wrote molecule data (mol_*.dat, or
+        mol_<species>_*.dat for one of several species)"""
+        return os.path.exists(os.path.join(self.sim_dir, f'{self._mol_base(species)}_0.dat'))
+
+    def mol_species(self):
+        """Names of the ice/vapour species with their own output files
+        (mol_<name>_*.dat); empty for a run with a single unnamed species,
+        which writes mol_*.dat"""
+        files = os.listdir(self.sim_dir)
+        return sorted(f[4:-6] for f in files
+                      if f.startswith('mol_') and f.endswith('_0.dat') and f != 'mol_0.dat')
+
+    @staticmethod
+    def _mol_base(species):
+        """File base name of the molecule data: mol for a single unnamed
+        species, otherwise mol_<species>"""
+        return 'mol' if species is None else f'mol_{species}'
+
 
     def load_grain_props_snap(self, snap_num):
         """Load the grain properties (a, rho) for a single snapshot"""
@@ -478,28 +494,31 @@ class CuDiscModel:
 
         return Sig_g, Sig_d, v_d, v_g
 
-    def load_mol(self):
+    def load_mol(self, species=None):
         """Load the molecule data for all snapshots. ice is (..., Ndust) for
         files written with separate grain properties, or (..., Ndust, 3)
-        (ice, a, rho) for older files with the grain properties packed in."""
-        self._check_snapshots('mol')
+        (ice, a, rho) for older files with the grain properties packed in.
+        With several species, give the species name (see mol_species)."""
+        base = self._mol_base(species)
+        self._check_snapshots(base)
         num_snaps = self._get_num_snaps()
 
-        snap = self.load_mol_snap(0)
+        snap = self.load_mol_snap(0, species)
         vap = np.empty((num_snaps,) + snap.vap.shape)
         ice = np.empty((num_snaps,) + snap.ice.shape)
         for n in range(num_snaps):
             if n > 0:
-                snap = self.load_mol_snap(n)
+                snap = self.load_mol_snap(n, species)
             vap[n], ice[n] = snap.vap, snap.ice
 
         return Molecule(vap, ice)
 
-    def load_mol_snap(self, snap_num):
+    def load_mol_snap(self, snap_num, species=None):
 
-        (NR, NZ, Ndust), data = self._read_snap('mol', snap_num)
+        base = self._mol_base(species)
+        (NR, NZ, Ndust), data = self._read_snap(base, snap_num)
 
-        if self._mol_layout(snap_num) == 'ice':
+        if self._mol_layout(snap_num, base) == 'ice':
             data = data.reshape(NR, NZ, Ndust + 1)
             vap = data[:,:,0]
             ice = data[:,:,1:]
@@ -517,17 +536,17 @@ class CuDiscModel:
         data = np.fromfile(snap_file, dtype=np.double, offset=3*np.dtype(np.intc).itemsize)
         return header, data
 
-    def _mol_layout(self, snap_num):
+    def _mol_layout(self, snap_num, base='mol'):
         """'ice' (ice only) or 'packed' (ice, a, rho), from the size of
-        mol_{snap_num}.dat"""
-        snap_file = os.path.join(self.sim_dir, f'mol_{snap_num}.dat')
+        {base}_{snap_num}.dat"""
+        snap_file = os.path.join(self.sim_dir, f'{base}_{snap_num}.dat')
         NR, NZ, Ndust = np.fromfile(snap_file, dtype=np.intc, count=3)
         n = (os.path.getsize(snap_file) - 3*np.dtype(np.intc).itemsize) // np.dtype(np.double).itemsize
         if n == NR*NZ*(Ndust+1):
             return 'ice'
         if n == NR*NZ*(3*Ndust+1):
             return 'packed'
-        raise ValueError(f"mol_{snap_num}.dat has {n} values, neither NR*NZ*(Ndust+1) "
+        raise ValueError(f"{base}_{snap_num}.dat has {n} values, neither NR*NZ*(Ndust+1) "
                          f"nor NR*NZ*(3*Ndust+1) for NR, NZ, Ndust = {NR}, {NZ}, {Ndust}")
 
     def _check_snapshots(self, base):
@@ -542,7 +561,7 @@ class CuDiscModel:
 
         def describe(n):
             header = tuple(int(x) for x in np.fromfile(files[n], dtype=np.intc, count=3))
-            return header + ((self._mol_layout(n),) if base == 'mol' else ())
+            return header + ((self._mol_layout(n, base),) if base.startswith('mol') else ())
 
         first = describe(0)
         differ = [n for n in range(1, num_snaps) if describe(n) != first]
@@ -550,18 +569,18 @@ class CuDiscModel:
             raise ValueError(f"{base}_*.dat differ from snapshot 0 {first} "
                              f"in snapshots {differ}: e.g. {differ[0]} is {describe(differ[0])}")
 
-    def load_mol1D(self):
+    def load_mol1D(self, species=None):
         """Load the molecule data for all snapshots of a 1D run (taken from
         the cell at iZ = 2). ice has the same layouts as in load_mol."""
-        self._check_snapshots('mol')
+        self._check_snapshots(self._mol_base(species))
         num_snaps = self._get_num_snaps()
 
-        snap = self.load_mol_snap(0)
+        snap = self.load_mol_snap(0, species)
         vap = np.empty((num_snaps,) + snap.vap[:,2].shape)
         ice = np.empty((num_snaps,) + snap.ice[:,2].shape)
         for n in range(num_snaps):
             if n > 0:
-                snap = self.load_mol_snap(n)
+                snap = self.load_mol_snap(n, species)
             vap[n], ice[n] = snap.vap[:,2], snap.ice[:,2]
 
         return Molecule1D(vap, ice)

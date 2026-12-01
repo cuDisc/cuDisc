@@ -446,7 +446,13 @@ void DustDyn1D<use_full_stokes>::operator() (Grid& g, Field3D<Prims1D>& W_d, Fie
     }
 }
 
-__global__ void _init_tracer_prims(GridRef g, Field3DRef<Prims1D> w, FieldConstRef<Prims1D> wg, Field3DRef<Prims1D> w_trac, Field3DRef<Prims1D> w_trac_vap, Field3DRef<Prims1D> w_trac_vap_mid, Field3DRef<double> tracers, MoleculeRef mol) {
+// Ice-vapour dynamics. The ice of each species is a tracer of the dust
+// (a Field4D with the dust's size bins for each species), the vapours
+// diffuse with the gas. Kernels that do not depend on the size bin run on all
+// species at once (flat()); the diffusive fluxes, which use D for each size,
+// run on one species at a time.
+
+__global__ void _init_tracer_prims(GridRef g, Field3DRef<Prims1D> w, FieldConstRef<Prims1D> wg, Field4DRef<Prims1D> w_trac, Field3DRef<Prims1D> w_trac_vap, Field3DRef<Prims1D> w_trac_vap_mid, MoleculesRef mol) {
 
     int iidx = threadIdx.z + blockIdx.z*blockDim.z ;
     int jidx = threadIdx.y + blockIdx.y*blockDim.y ;
@@ -458,24 +464,26 @@ __global__ void _init_tracer_prims(GridRef g, Field3DRef<Prims1D> w, FieldConstR
     for (int i=iidx; i<g.NR+2*g.Nghost; i+=istride) {
         for (int j=jidx; j<g.Nphi+2*g.Nghost; j+=jstride) {
 
-            // The vapour, once per cell
+            // The vapours, once per cell
             if (kidx == 0) {
-                w_trac_vap(i,j,0)[0] = mol.vap(i,j);
-                w_trac_vap_mid(i,j,0)[0] = mol.vap(i,j);
+                for (int s=0; s<mol.Ns; s++) {
+                    w_trac_vap(i,j,s)[0] = mol.vap(i,j,s);
+                    w_trac_vap_mid(i,j,s)[0] = mol.vap(i,j,s);
 
-                for (int l=1; l<4; l++) {
-                    w_trac_vap(i,j,0)[l] = wg(i,j)[l];
-                    w_trac_vap_mid(i,j,0)[l] = wg(i,j)[l];
+                    for (int l=1; l<4; l++) {
+                        w_trac_vap(i,j,s)[l] = wg(i,j)[l];
+                        w_trac_vap_mid(i,j,s)[l] = wg(i,j)[l];
+                    }
                 }
             }
 
             for (int k=kidx; k<w.Nd; k+=kstride) {
-
-                w_trac(i,j,k)[0] = tracers(i,j,k);
-                for (int l=1; l<4; l++) {
-                    w_trac(i,j,k)[l] = w(i,j,k)[l];
+                for (int s=0; s<mol.Ns; s++) {
+                    w_trac(i,j,s,k)[0] = mol.ice(i,j,s,k);
+                    for (int l=1; l<4; l++) {
+                        w_trac(i,j,s,k)[l] = w(i,j,k)[l];
+                    }
                 }
-
             }
         }
     }
@@ -509,7 +517,7 @@ __global__ void _update_tracers(GridRef g, Field3DRef<Prims1D> w_trac, FieldCons
 
 }
 
-__global__ void _update_tracer_vap(GridRef g, Field3DRef<Prims1D> w_trac, FieldConstRef<Prims1D> w_gas, MoleculeRef mol, double floor) {
+__global__ void _update_tracer_vap(GridRef g, Field3DRef<Prims1D> w_trac, FieldConstRef<Prims1D> w_gas, MoleculesRef mol, double floor) {
 
     int iidx = threadIdx.x + blockIdx.x*blockDim.x ;
     int jidx = threadIdx.y + blockIdx.y*blockDim.y ;
@@ -518,19 +526,21 @@ __global__ void _update_tracer_vap(GridRef g, Field3DRef<Prims1D> w_trac, FieldC
 
     for (int i=iidx; i<g.NR+2*g.Nghost; i+=istride) {
         for (int j=jidx; j<g.Nphi+2*g.Nghost; j+=jstride) {
-            double f = w_trac(i,j,0)[0] / (floor * w_gas(i,j)[0]) ;
-            if (f < 1.1) {
-                mol.vap(i,j) = w_gas(i,j)[0] * floor;
-            }          
-            else{
-                mol.vap(i,j) = w_trac(i,j,0)[0];
-            } 
+            for (int s=0; s<mol.Ns; s++) {
+                double f = w_trac(i,j,s)[0] / (floor * w_gas(i,j)[0]) ;
+                if (f < 1.1) {
+                    mol.vap(i,j,s) = w_gas(i,j)[0] * floor;
+                }          
+                else{
+                    mol.vap(i,j,s) = w_trac(i,j,s)[0];
+                } 
+            }
         }
     }
 
 }
 
-__global__ void _copy_dust_vels(GridRef g, Field3DRef<Prims1D> wd, Field3DRef<Prims1D> wtrac) {
+__global__ void _copy_dust_vels(GridRef g, Field3DRef<Prims1D> wd, Field4DRef<Prims1D> wtrac) {
 
     int iidx = threadIdx.x + blockIdx.x*blockDim.x ;
     int jidx = threadIdx.y + blockIdx.y*blockDim.y ;
@@ -542,58 +552,74 @@ __global__ void _copy_dust_vels(GridRef g, Field3DRef<Prims1D> wd, Field3DRef<Pr
     for (int i=iidx; i<g.NR+2*g.Nghost; i+=istride) {
         for (int j=jidx; j<g.Nphi+2*g.Nghost; j+=jstride) {   
             for (int k=kidx; k<wd.Nd; k+=kstride) {
-                for (int l=1; l<4; l++) {
-                    wtrac(i,j,k)[l] = wd(i,j,k)[l];
+                for (int s=0; s<wtrac.Ns; s++) {
+                    for (int l=1; l<4; l++) {
+                        wtrac(i,j,s,k)[l] = wd(i,j,k)[l];
+                    }
                 }
             }
         }
     }
 }
 
+// View of entry s of each cell of f (one vapour species)
+template<typename T>
+static Field3DRef<T> entry(Field3D<T>& f, int s) {
+    return Field3DRef<T>(Field3DRef<T>(f), s, 1) ;
+}
 
 template<bool use_full_stokes>
-void DustDyn1D<use_full_stokes>::operator() (Grid& g, Field3D<Prims1D>& W_d, Field<Prims1D>& W_g, Molecule& mol, Field3D<double>& D_vap, double dt, SizeGrid& sizes) {
+void DustDyn1D<use_full_stokes>::operator() (Grid& g, Field3D<Prims1D>& W_d, Field<Prims1D>& W_g, Molecules& mol, Field3D<double>& D_vap, double dt, SizeGrid& sizes) {
+
+    if (mol.num_dust() != W_d.Nd)
+        throw std::invalid_argument("DustDyn1D: the molecules must have the number of grain sizes of the dust") ;
+
+    int Nd = W_d.Nd, Ns = mol.num_species() ;
+    int NR = g.NR+2*g.Nghost, NZ = 1+2*g.Nghost ;
 
     dim3 threads(32,1,16) ;
-    dim3 blocks((g.NR + 2*g.Nghost+31)/32,1,(W_d.Nd+15)/16) ;
+    dim3 blocks((NR+31)/32,1,(Nd+15)/16) ;
+    // All the tracers at once
+    dim3 blocks_trac((NR+31)/32,1,(Ns*Nd+15)/16) ;
 
     // calculate advection-diffusion
 
-    Field3D<Prims1D> W_d_mid = Field3D<Prims1D>(g.NR+2*g.Nghost,1+2*g.Nghost,W_d.Nd);
-    Field3D<Prims1D> W_trac_mid = Field3D<Prims1D>(g.NR+2*g.Nghost,1+2*g.Nghost,W_d.Nd);
+    Field3D<Prims1D> W_d_mid = Field3D<Prims1D>(NR,NZ,Nd);
+    Field4D<Prims1D> W_trac_mid = Field4D<Prims1D>(NR,NZ,Ns,Nd);
 
-    Field3D<Prims1D> W_trac = create_field3D<Prims1D>(g, W_d.Nd);
-    Field3D<Prims1D> W_trac_vap = create_field3D<Prims1D>(g, 1);
-    Field3D<Prims1D> W_trac_vap_mid = create_field3D<Prims1D>(g, 1);
+    Field4D<Prims1D> W_trac = create_field4D<Prims1D>(g, Ns, Nd);
+    Field3D<Prims1D> W_trac_vap = create_field3D<Prims1D>(g, Ns);
+    Field3D<Prims1D> W_trac_vap_mid = create_field3D<Prims1D>(g, Ns);
     // Species (contiguous in memory) on x
-    dim3 threads_trac(32,1,8) ;
-    dim3 blocks_trac((W_d.Nd+31)/32, g.Nphi + 2*g.Nghost, (g.NR + 2*g.Nghost+7)/8) ;
-    _init_tracer_prims<<<blocks_trac,threads_trac>>>(g, W_d, W_g, W_trac, W_trac_vap, W_trac_vap_mid, mol.ice, mol);
+    dim3 threads_init(32,1,8) ;
+    dim3 blocks_init((Nd+31)/32, g.Nphi + 2*g.Nghost, (NR+7)/8) ;
+    _init_tracer_prims<<<blocks_init,threads_init>>>(g, W_d, W_g, W_trac, W_trac_vap, W_trac_vap_mid, mol);
 
     if (_boundary & BoundaryFlags::set_ext_R_inner || _boundary & BoundaryFlags::set_ext_R_outer) {
         copy_boundaries<<<blocks,threads>>>(g, W_d, W_d_mid, _boundary);
-        copy_boundaries<<<blocks,threads>>>(g, W_trac, W_trac_mid, _boundary);
+        copy_boundaries<<<blocks_trac,threads>>>(g, W_trac.flat(), W_trac_mid.flat(), _boundary);
     }
 
-    Field3D<double> flux = Field3D<double>(g.NR+2*g.Nghost,1+2*g.Nghost,W_d.Nd);
-    Field3D<double> flux_trac = Field3D<double>(g.NR+2*g.Nghost,1+2*g.Nghost,W_d.Nd);
-    Field3D<double> flux_tracvap = Field3D<double>(g.NR+2*g.Nghost,1+2*g.Nghost,1);
+    Field3D<double> flux = Field3D<double>(NR,NZ,Nd);
+    Field4D<double> flux_trac = Field4D<double>(NR,NZ,Ns,Nd);
+    Field3D<double> flux_tracvap = Field3D<double>(NR,NZ,Ns);
 
     _set_bounds_d<<<blocks,threads>>>(g, W_d, _boundary, _floor);
-    _set_bounds_d<<<blocks,threads>>>(g, W_trac, _boundary, 1e-100*_floor);
+    _set_bounds_d<<<blocks_trac,threads>>>(g, W_trac.flat(), _boundary, 1e-100*_floor);
     check_CUDA_errors("_set_bounds_d");
 
     // Calc donor cell flux
 
     _calc_diff_flux<<<blocks,threads>>>(g, W_d, W_g, flux, _D, _gas_floor, _boundary);
-    _calc_diff_flux<<<blocks,threads>>>(g, W_trac, W_g, flux_trac, _D, _gas_floor, _boundary);
+    for (int s=0; s<Ns; s++)
+        _calc_diff_flux<<<blocks,threads>>>(g, W_trac.species(s), W_g, flux_trac.species(s), _D, _gas_floor, _boundary);
 
     // Update quantities a half time step
     _set_boundary_flux<<<blocks,threads>>>(g, _boundary, flux);
-    _set_boundary_flux<<<blocks,threads>>>(g, _boundary, flux_trac);
+    _set_boundary_flux<<<blocks_trac,threads>>>(g, _boundary, flux_trac.flat());
     check_CUDA_errors("_set_boundary_flux");
     _update_mid_Sig<<<blocks,threads>>>(g, W_d_mid, W_d, W_g, dt, flux, _floor);
-    _update_mid_Sig<<<blocks,threads>>>(g, W_trac_mid, W_trac, W_g, dt, flux_trac, 1e-100*_floor);
+    _update_mid_Sig<<<blocks_trac,threads>>>(g, W_trac_mid.flat(), W_trac.flat(), W_g, dt, flux_trac.flat(), 1e-100*_floor);
     check_CUDA_errors("_update_mid_Sig");
     cudaDeviceSynchronize();
 
@@ -608,20 +634,21 @@ void DustDyn1D<use_full_stokes>::operator() (Grid& g, Field3D<Prims1D>& W_d, Fie
 
     _copy_dust_vels<<<blocks,threads>>>(g, W_d_mid, W_trac_mid);
     _set_bounds_d<<<blocks,threads>>>(g, W_d_mid, _boundary, _floor);
-    _set_bounds_d<<<blocks,threads>>>(g, W_trac_mid, _boundary, 1e-100*_floor);
+    _set_bounds_d<<<blocks_trac,threads>>>(g, W_trac_mid.flat(), _boundary, 1e-100*_floor);
     check_CUDA_errors("_set_bounds_d");
 
     // Compute fluxes with Van Leer
 
     _calc_diff_flux_vl<<<blocks,threads>>>(g, W_d_mid, W_g, flux, _D, _gas_floor, _boundary);
-    _calc_diff_flux_vl<<<blocks,threads>>>(g, W_trac_mid, W_g, flux_trac, _D, _gas_floor, _boundary);
+    for (int s=0; s<Ns; s++)
+        _calc_diff_flux_vl<<<blocks,threads>>>(g, W_trac_mid.species(s), W_g, flux_trac.species(s), _D, _gas_floor, _boundary);
     check_CUDA_errors("_calc_diff_flux_vl");
 
     _set_boundary_flux<<<blocks,threads>>>(g, _boundary, flux);
-    _set_boundary_flux<<<blocks,threads>>>(g, _boundary, flux_trac);
+    _set_boundary_flux<<<blocks_trac,threads>>>(g, _boundary, flux_trac.flat());
     check_CUDA_errors("_set_boundary_flux");
     _update_Sig<<<blocks,threads>>>(g, W_d, W_g, dt, flux, _floor);
-    _update_Sig<<<blocks,threads>>>(g, W_trac, W_g, dt, flux_trac, 1e-100*_floor);
+    _update_Sig<<<blocks_trac,threads>>>(g, W_trac.flat(), W_g, dt, flux_trac.flat(), 1e-100*_floor);
     check_CUDA_errors("_update_Sig");
     cudaDeviceSynchronize();
 
@@ -634,42 +661,50 @@ void DustDyn1D<use_full_stokes>::operator() (Grid& g, Field3D<Prims1D>& W_d, Fie
         calculate_dust_vel<false>(g, W_d, W_g, _cs, _star, sizes, _D, _mu, _alpha, _floor);
     }
 
-    _update_tracers<<<blocks,threads>>>(g, W_trac, W_g, mol.ice, 1e-100*_floor);
+    _update_tracers<<<blocks_trac,threads>>>(g, W_trac.flat(), W_g, mol.ice.flat(), 1e-100*_floor);
 
-    // vapour update
+    // vapour update: all vapours diffuse with D_vap
 
     dim3 threads_vap(512,1,1) ;
-    dim3 blocks_vap((g.NR + 2*g.Nghost+511)/512,(g.Nphi + 2*g.Nghost), 1) ;
+    dim3 blocks_vap((NR+511)/512,(g.Nphi + 2*g.Nghost), 1) ;
+    // All the vapours at once
+    dim3 threads_vaps(32,1,16) ;
+    dim3 blocks_vaps((NR+31)/32,1,(Ns+15)/16) ;
 
     if (_boundary & BoundaryFlags::set_ext_R_inner || _boundary & BoundaryFlags::set_ext_R_outer) {
-        copy_boundaries<<<blocks_vap,threads_vap>>>(g, W_trac_vap, W_trac_vap_mid, _boundary);
+        copy_boundaries<<<blocks_vaps,threads_vaps>>>(g, W_trac_vap, W_trac_vap_mid, _boundary);
     }
 
-    _set_bounds_d<<<blocks_vap,threads_vap>>>(g, W_trac_vap, _boundary, 1e-100*_floor);
+    _set_bounds_d<<<blocks_vaps,threads_vaps>>>(g, W_trac_vap, _boundary, 1e-100*_floor);
     check_CUDA_errors("_set_bounds_d");
 
-    // Calc donor cell flux
+    for (int s=0; s<Ns; s++) {
+        Field3DRef<Prims1D> W_s = entry(W_trac_vap, s), W_mid_s = entry(W_trac_vap_mid, s) ;
+        Field3DRef<double> flux_s = entry(flux_tracvap, s) ;
 
-    _calc_diff_flux<<<blocks_vap,threads_vap>>>(g, W_trac_vap, W_g, flux_tracvap, D_vap, _gas_floor, _boundary);
-    check_CUDA_errors("_set_bounds_d");
+        // Calc donor cell flux
 
-    // Update quantities a half time step
-    _set_boundary_flux<<<blocks_vap,threads_vap>>>(g, _boundary, flux_tracvap);
-    check_CUDA_errors("_set_boundary_flux");
-    _update_mid_Sig<<<blocks_vap,threads_vap>>>(g, W_trac_vap_mid, W_trac_vap, W_g, dt, flux_tracvap, 1e-100*_floor);
-    check_CUDA_errors("_update_mid_Sig");
-    _set_bounds_d<<<blocks_vap,threads_vap>>>(g, W_trac_vap_mid, _boundary, 1e-100*_floor);
-    check_CUDA_errors("_set_bounds_d");
+        _calc_diff_flux<<<blocks_vap,threads_vap>>>(g, W_s, W_g, flux_s, D_vap, _gas_floor, _boundary);
+        check_CUDA_errors("_calc_diff_flux");
 
-    // Compute fluxes with Van Leer
+        // Update quantities a half time step
+        _set_boundary_flux<<<blocks_vap,threads_vap>>>(g, _boundary, flux_s);
+        check_CUDA_errors("_set_boundary_flux");
+        _update_mid_Sig<<<blocks_vap,threads_vap>>>(g, W_mid_s, W_s, W_g, dt, flux_s, 1e-100*_floor);
+        check_CUDA_errors("_update_mid_Sig");
+        _set_bounds_d<<<blocks_vap,threads_vap>>>(g, W_mid_s, _boundary, 1e-100*_floor);
+        check_CUDA_errors("_set_bounds_d");
 
-    _calc_diff_flux_vl<<<blocks_vap,threads_vap>>>(g, W_trac_vap_mid, W_g, flux_tracvap, D_vap, _gas_floor, _boundary);
-    check_CUDA_errors("_calc_diff_flux_vl");
+        // Compute fluxes with Van Leer
 
-    _set_boundary_flux<<<blocks_vap,threads_vap>>>(g, _boundary, flux_tracvap);
-    check_CUDA_errors("_set_boundary_flux");
-    _update_Sig<<<blocks_vap,threads_vap>>>(g, W_trac_vap, W_g, dt, flux_tracvap, 1e-100*_floor);
-    check_CUDA_errors("_update_Sig");
+        _calc_diff_flux_vl<<<blocks_vap,threads_vap>>>(g, W_mid_s, W_g, flux_s, D_vap, _gas_floor, _boundary);
+        check_CUDA_errors("_calc_diff_flux_vl");
+
+        _set_boundary_flux<<<blocks_vap,threads_vap>>>(g, _boundary, flux_s);
+        check_CUDA_errors("_set_boundary_flux");
+        _update_Sig<<<blocks_vap,threads_vap>>>(g, W_s, W_g, dt, flux_s, 1e-100*_floor);
+        check_CUDA_errors("_update_Sig");
+    }
 
     _update_tracer_vap<<<blocks_vap,threads_vap>>>(g, W_trac_vap, W_g, mol, 1e-100*_floor);
 }
