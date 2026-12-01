@@ -881,8 +881,11 @@ void DustDynamics::update_quants(Grid& g, Field3DRef<Prims> w, Field3DRef<Quants
     _update_quants<<<blocks,threads>>>(g, q_mids, q, dt, fluxR, fluxZ);
     check_CUDA_errors("_update_quants") ;
     _calc_prim<<<blocks,threads>>>(g, q_mids, w);
-    check_CUDA_errors("_calc_prim") ; 
-    _fix_negative_density<<<blocks,threads>>>(g, w, FieldConstRef<Prims>(w_gas), _floor);
+    check_CUDA_errors("_calc_prim") ;
+    // Used for the vapour tracers: floor at the tracer floor (as for the ice
+    // and the vapour's active cells), not the dust floor, which would create
+    // vapour (equal amounts of every species) wherever the vapour undershoots.
+    _fix_negative_density<<<blocks,threads>>>(g, w, FieldConstRef<Prims>(w_gas), 1e-100*_floor);
     check_CUDA_errors("_fix_negative_density") ;
 }
 
@@ -949,7 +952,7 @@ void DustDynamics::reinitialize_active(Grid& g, const Field3D<Prims>& w_dust,
 
 __global__
 void _compute_CFL_diff(GridRef g, Field3DConstRef<Prims> w, FieldConstRef<Prims> w_gas, FieldRef<double> CFL_grid, Field3DConstRef<double> D,
-                        Field3DConstRef<int> active, double CFL_adv, double CFL_diff) {
+                        Field3DConstRef<int> active, double CFL_adv, double CFL_diff, bool do_diffusion) {
 
     int iidx = threadIdx.x + blockIdx.x*blockDim.x ;
     int jidx = threadIdx.y + blockIdx.y*blockDim.y ;
@@ -969,7 +972,7 @@ void _compute_CFL_diff(GridRef g, Field3DConstRef<Prims> w, FieldConstRef<Prims>
                 double CFL_RZmin = min(dtR, dtZ);
                 CFL_k = min(CFL_k, CFL_adv*CFL_RZmin);
 
-                if (D(i,j,k) != 0) {
+                if (do_diffusion && D(i,j,k) != 0) {
                     dtR = abs(g.dRe(i)*g.dRe(i) * w_gas(i,j).rho / D(i,j,k));
                     dtZ = abs(g.dZe(i,j)*g.dZe(i,j) * w_gas(i,j).rho / D(i,j,k));
 
@@ -984,7 +987,8 @@ void _compute_CFL_diff(GridRef g, Field3DConstRef<Prims> w, FieldConstRef<Prims>
 
 __global__
 void _compute_CFL_diff(GridRef g, Field3DConstRef<Prims> w, FieldConstRef<Prims> w_gas, FieldRef<double> CFL_grid, Field3DConstRef<double> D,
-                        Field3DConstRef<int> active, Field3DConstRef<int> active_vap, double CFL_adv, double CFL_diff) {
+                        Field3DConstRef<int> active, Field3DConstRef<int> active_vap, double CFL_adv, double CFL_diff,
+                        bool do_diffusion) {
 
     int iidx = threadIdx.x + blockIdx.x*blockDim.x ;
     int jidx = threadIdx.y + blockIdx.y*blockDim.y ;
@@ -1008,7 +1012,7 @@ void _compute_CFL_diff(GridRef g, Field3DConstRef<Prims> w, FieldConstRef<Prims>
                 double CFL_RZmin = min(dtR, dtZ);
                 CFL_k = min(CFL_k, CFL_adv*CFL_RZmin);
 
-                if (D(i,j,0) != 0) {
+                if (do_diffusion && D(i,j,0) != 0) {
                     dtR = abs(g.dRe(i)*g.dRe(i) * w_gas(i,j).rho / D(i,j,0));
                     dtZ = abs(g.dZe(i,j)*g.dZe(i,j) * w_gas(i,j).rho / D(i,j,0));
 
@@ -1027,7 +1031,7 @@ void _compute_CFL_diff(GridRef g, Field3DConstRef<Prims> w, FieldConstRef<Prims>
                 double CFL_RZmin = min(dtR, dtZ);
                 CFL_k = min(CFL_k, CFL_adv*CFL_RZmin);
 
-                if (D(i,j,k) != 0) {
+                if (do_diffusion && D(i,j,k) != 0) {
                     dtR = abs(g.dRe(i)*g.dRe(i) * w_gas(i,j).rho / D(i,j,k));
                     dtZ = abs(g.dZe(i,j)*g.dZe(i,j) * w_gas(i,j).rho / D(i,j,k));
 
@@ -1059,7 +1063,7 @@ double DustDynamics::get_CFL_limit(const Grid& g, const Field3D<Prims>& w, const
     }
 
     _compute_CFL_diff<<<blocks,threads>>>(g, w, w_gas, CFL_grid, _D, *_active,
-                                          _CFL_adv, _CFL_diff);
+                                          _CFL_adv, _CFL_diff, _DoDiffusion);
     check_CUDA_errors("_compute_CFL_diff") ;
     Reduction::scan_R_min(g, CFL_grid);
 
@@ -1108,7 +1112,7 @@ double DustDynamics::get_CFL_limit(const Grid& g, const Field3D<Prims>& w, const
     ensure_active_vap(g, mol, w_gas) ;
 
     _compute_CFL_diff<<<blocks,threads>>>(g, w, w_gas, CFL_grid, _D, 
-                                            *_active, *_active_vap, _CFL_adv, _CFL_diff);
+                                            *_active, *_active_vap, _CFL_adv, _CFL_diff, _DoDiffusion);
     check_CUDA_errors("_compute_CFL_diff") ;
     Reduction::scan_R_min(g, CFL_grid);
 
@@ -1139,7 +1143,7 @@ double DustDynamics::get_CFL_limit_debug(const Grid& g, const Field3D<Prims>& w,
     }
 
     _compute_CFL_diff<<<blocks,threads>>>(g, w, w_gas, CFL_grid, _D, *_active,
-                                          _CFL_adv, _CFL_diff);
+                                          _CFL_adv, _CFL_diff, _DoDiffusion);
     check_CUDA_errors("_compute_CFL_diff") ;
 
     double dt = std::numeric_limits<double>::max() ;
