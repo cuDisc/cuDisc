@@ -58,6 +58,9 @@ class DustDyn1D {
         void operator() (Grid& g, Field3D<Prims1D>& W_d, Field<Prims1D>& W_g, Molecules& mol, Field3D<double>& D_vap, double dt, SizeGrid& sizes) ;
         void operator() (Grid& g, Grid& g2D, Field3D<Prims1D>& W_d, Field<Prims1D>& W_g, Field<Prims>& W_g2D, double dt) ;
         double get_CFL_limit(const Grid& g, const Field3D<Prims1D>& W_d, const Field<Prims1D>& W_g) ;
+        // Including the vapour, which moves with the gas and diffuses with D_vap
+        double get_CFL_limit(const Grid& g, const Field3D<Prims1D>& W_d, const Field<Prims1D>& W_g,
+                             const Molecules& mol, const Field3D<double>& D_vap) ;
 
     private:
 
@@ -72,6 +75,10 @@ class DustDyn1D {
         // velocities of W
         template<class VelUpdate>
         void dust_step(Grid& g, Field3D<Prims1D>& W_d, Field<Prims1D>& W_g, double dt, VelUpdate update_vel) ;
+
+        // Time step limit, including the vapour vap (which may have no entries)
+        double CFL_limit(const Grid& g, const Field3D<Prims1D>& W_d, const Field<Prims1D>& W_g,
+                         Field3DConstRef<double> vap, Field3DConstRef<double> D_vap) ;
 
         Field3DRef<double> _D;
         FieldConstRef<double> _cs;

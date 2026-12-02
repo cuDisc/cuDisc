@@ -156,12 +156,13 @@ double compute_diff_flux(GridRef& g, Field3DConstRef<Prims1D>& W_d, FieldConstRe
 }
 
 /* Mass flux through the inner face of cell i, from the cell values (donor
- * cell) or the Van Leer reconstruction. Sets flux unless v_av is NaN.
+ * cell) or the Van Leer reconstruction: no advective flux where the flow
+ * diverges from the face, else upwind of the Roe-averaged velocity v_av.
+ * Sets flux unless v_av is NaN.
  *
- * NOTE: the v_l < 0 < v_r case is always overwritten by the v_av cases (see
- * notes/dustdynamics_cleanup.md). The donor-cell and Van Leer versions are
- * kept separate (as written) because merging them changes the FMA
- * contraction, and so the results at round-off level.
+ * The donor-cell and Van Leer versions are kept separate (as written)
+ * because merging them changes the FMA contraction, and so the results at
+ * round-off level.
  */
 __device__
 void construct_diff_fluxes(GridRef& g, double v_l, double v_r, double v_av, 
@@ -171,15 +172,15 @@ void construct_diff_fluxes(GridRef& g, double v_l, double v_r, double v_av,
         flux(i,g.Nghost,k) = diff_flux; 
     }
     
-    if (v_av > 0.) {  
+    else if (v_av > 0.) {  
         flux(i,g.Nghost,k) = sig_l*v_l + diff_flux;
     }
 
-    if (v_av < 0.) {   
+    else if (v_av < 0.) {   
         flux(i,g.Nghost,k) = sig_r*v_r + diff_flux;
     }
 
-    if (v_av == 0.) {
+    else if (v_av == 0.) {
         flux(i,g.Nghost,k) = 0.5*(sig_l*v_l + sig_r*v_r + 2*diff_flux);
     }
 }
@@ -314,11 +315,8 @@ __global__ void _set_boundary_flux(GridRef g, int bound, Field3DRef<double> flux
     }
 }
 
-/* Update Sig by dt: W_out = W_in + fluxes. W_out may be W_in.
- *
- * NOTE: below the floor this floors W_in, not W_out, which for the half step
- * (W_out = W_mid) resets the start-of-step value instead (see
- * notes/dustdynamics_cleanup.md).
+/* Update Sig by dt: W_out = W_in + fluxes, floored at floor*Sig_gas. W_out
+ * may be W_in.
  */
 __global__ void _update_Sig(GridRef g, Field3DRef<Prims1D> W_out, Field3DRef<Prims1D> W_in, FieldConstRef<Prims1D> W_g, double dt, Field3DRef<double> flux, double floor) {
 
@@ -334,7 +332,7 @@ __global__ void _update_Sig(GridRef g, Field3DRef<Prims1D> W_out, Field3DRef<Pri
 
             W_out(i,j,k).Sig = W_in(i,j,k).Sig + (dt/dV)*dRf;
 
-            if (W_out(i,j,k).Sig < 1.1*floor*W_g(i,g.Nghost).Sig) { W_in(i,j,k).Sig = floor*W_g(i,g.Nghost).Sig; }
+            if (W_out(i,j,k).Sig < 1.1*floor*W_g(i,g.Nghost).Sig) { W_out(i,j,k).Sig = floor*W_g(i,g.Nghost).Sig; }
         }
     }
 }
@@ -520,6 +518,9 @@ __global__ void _copy_dust_vels(GridRef g, Field3DRef<Prims1D> wd, Field4DRef<Pr
 template<bool use_full_stokes>
 void DustDyn1D<use_full_stokes>::operator() (Grid& g, Field3D<Prims1D>& W_d, Field<Prims1D>& W_g, Molecules& mol, Field3D<double>& D_vap, double dt, SizeGrid& sizes) {
 
+    if (_boundary & BoundaryFlags::const_Mdot_R_inner || _boundary & BoundaryFlags::const_Mdot_R_outer) {
+        throw std::runtime_error("Const Mdot BC not implemented for 1D dust, please change") ;
+    } 
     if (mol.num_dust() != W_d.Nd)
         throw std::invalid_argument("DustDyn1D: the molecules must have the number of grain sizes of the dust") ;
 
@@ -595,42 +596,76 @@ void DustDyn1D<use_full_stokes>::operator() (Grid& g, Field3D<Prims1D>& W_d, Fie
     check_CUDA_errors("_update_tracers");
 }
 
-// Time step limit of each cell, from the dust sizes above 10 times the floor
+// Time step limit of advection with v_R and diffusion with D over cell i
+__device__ inline
+double cell_CFL(GridRef& g, int i, double v_R, double Sig_g, double D,
+                double CFL_adv, double CFL_diff, double CFL_k) {
+
+    double dtR = fabs(g.dRe(i)/v_R);
+    CFL_k = min(CFL_k, CFL_adv*dtR);
+
+    if (D != 0) {
+        dtR = abs(g.dRe(i)*g.dRe(i) * Sig_g / D);
+        CFL_k = min(CFL_k, CFL_diff*dtR);
+    }
+    return CFL_k ;
+}
+
+/* Time step limit of each cell, from the dust sizes above 10 times the floor
+ * and, if any vapour species is above 10 times its floor (vap may have no
+ * entries), the vapour moving with the gas and diffusing with D_vap(i,j,0).
+ */
 __global__
 void _compute_CFL(GridRef g, Field3DConstRef<Prims1D> W_d, FieldConstRef<Prims1D> W_g, FieldRef<double> CFL_grid,
-                  Field3DConstRef<double> D, double CFL_adv, double CFL_diff, double floor) {
+                  Field3DConstRef<double> D, Field3DConstRef<double> vap, Field3DConstRef<double> D_vap,
+                  double CFL_adv, double CFL_diff, double floor, double vap_floor) {
 
     int j = g.Nghost;
 
     for (int i=threadIdx.x + blockIdx.x*blockDim.x + g.Nghost; i<g.NR+g.Nghost; i+=gridDim.x*blockDim.x) {
         double CFL_k = DBL_MAX;
+
+        bool vap_active = false;
+        for (int s=0; s<vap.Nd; s++)
+            vap_active = vap_active || !(vap(i,j,s) < 10.*W_g(i,j).Sig*vap_floor);
+
+        if (vap_active)
+            CFL_k = cell_CFL(g, i, W_g(i,j).v_R, W_g(i,j).Sig, D_vap(i,j,0), CFL_adv, CFL_diff, CFL_k) ;
+
         for (int k=0; k<W_d.Nd; k++) {
-
             if (W_d(i,j,k).Sig < 10.*W_g(i,j).Sig*floor) { continue; }
-
-            double dtR = fabs(g.dRe(i)/W_d(i,j,k).v_R);
-            CFL_k = min(CFL_k, CFL_adv*dtR);
-
-            if (D(i,j,k) != 0) {
-                dtR = abs(g.dRe(i)*g.dRe(i) * W_g(i,j).Sig / D(i,j,k));
-                CFL_k = min(CFL_k, CFL_diff*dtR);
-            }
+            CFL_k = cell_CFL(g, i, W_d(i,j,k).v_R, W_g(i,j).Sig, D(i,j,k), CFL_adv, CFL_diff, CFL_k) ;
         }
         CFL_grid(i,j) = CFL_k;
     }
 }
 
 template<bool use_full_stokes>
-double DustDyn1D<use_full_stokes>::get_CFL_limit(const Grid& g, const Field3D<Prims1D>& W_dust, const Field<Prims1D>& W_gas) {
+double DustDyn1D<use_full_stokes>::CFL_limit(const Grid& g, const Field3D<Prims1D>& W_dust, const Field<Prims1D>& W_gas,
+                                             Field3DConstRef<double> vap, Field3DConstRef<double> D_vap) {
 
     Field<double> CFL_grid = create_field<double>(g);
     set_all(g, CFL_grid, std::numeric_limits<double>::max());
 
-    _compute_CFL<<<(g.NR + 2*g.Nghost + 63)/64, 64>>>(g, W_dust, W_gas, CFL_grid, _D, _CFL_adv, _CFL_diff, _floor);
+    _compute_CFL<<<(g.NR + 2*g.Nghost + 63)/64, 64>>>(g, W_dust, W_gas, CFL_grid, _D, vap, D_vap,
+                                                       _CFL_adv, _CFL_diff, _floor, 1e-100*_floor);
     check_CUDA_errors("_compute_CFL");
     Reduction::scan_R_min(g, CFL_grid);
 
     return CFL_grid(g.NR+g.Nghost-1, g.Nghost);
+}
+
+template<bool use_full_stokes>
+double DustDyn1D<use_full_stokes>::get_CFL_limit(const Grid& g, const Field3D<Prims1D>& W_dust, const Field<Prims1D>& W_gas) {
+    // No vapour: an empty view
+    Field3DConstRef<double> none(Field3DConstRef<double>(_D), 0, 0) ;
+    return CFL_limit(g, W_dust, W_gas, none, none) ;
+}
+
+template<bool use_full_stokes>
+double DustDyn1D<use_full_stokes>::get_CFL_limit(const Grid& g, const Field3D<Prims1D>& W_dust, const Field<Prims1D>& W_gas,
+                                                 const Molecules& mol, const Field3D<double>& D_vap) {
+    return CFL_limit(g, W_dust, W_gas, mol.vap, D_vap) ;
 }
 
 template class DustDyn1D<true>;
