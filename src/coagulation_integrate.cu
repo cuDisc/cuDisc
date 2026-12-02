@@ -810,6 +810,7 @@ template int TimeIntegration::integrate_tracers<Prims1D>(Grid& g, Field3D<Prims1
 
 template int TimeIntegration::integrate_tracers_debug<Prims>(Grid& g, Field3D<Prims>& ws, Field<Prims>& wg, Molecules& mol, SizeGrid& sizes, double tmax, double& dt_coag, double floor) const;
 template int TimeIntegration::integrate_tracers_debug<Prims1D>(Grid& g, Field3D<Prims1D>& ws, Field<Prims1D>& wg, Molecules& mol, SizeGrid& sizes, double tmax, double& dt_coag, double floor) const;
+template double TimeIntegration::take_step_tracers<Prims>(Grid& g, Field3D<double>& y, Field<Prims>& wg, double& dtguess, Field3D<double>& tracers, Field<bool>& active, double floor) const;
 
 template int TimeIntegration::integrate<Prims>(Grid& g, Field3D<Prims>& ws, Field<Prims>& wg, double tmax, double& dt_coag, double floor) const;
 template int TimeIntegration::integrate<Prims1D>(Grid& g, Field3D<Prims1D>& ws, Field<Prims1D>& wg, double tmax, double& dt_coag, double floor) const;

@@ -243,15 +243,29 @@ __global__ void _update_sizegrid(GridRef g, Field3DRef<Grain> grains, DensityVie
         for (int j=jidx+g.Nghost; j<g.Nphi+g.Nghost; j+=jstride) {
             for (int k=kidx; k<Nd; k+=kstride) {
                 double rho_d = max(rho_dust(i,j,k),1e-200) ;
-                // Ice without a refractory core (e.g. ice moved into a bin whose dust was
-                // clipped to zero during coagulation) would give unbounded grain sizes, and
-                // NaN coagulation rates; treat such bins as bare grains.
+                // Ice without a (significant) refractory core gives unbounded grain sizes
+                // and NaN coagulation rates. This happens when coagulation drains a bin:
+                // the dust and ice are integrated separately, so their residuals are
+                // round-off and their ratio is meaningless (ice/dust ~ 1e155 was seen,
+                // a ~ 1e47 cm, whose mass overflows the single-precision kernel). Cap
+                // the ice carried by a grain at max_ice_to_dust times its core mass, for
+                // the size and density only (the ice tracers are unchanged). The cap is
+                // generous, since condensation near ice lines can give small grains a
+                // large ice/dust ratio, but bounds the size to <~ 2500 a_core, keeping the
+                // grain masses finite in the single-precision kernel (for the largest bins
+                // m1*m2 can overflow, which only zeroes their negligible Brownian term).
+                const double max_ice_to_dust = 1e10 ;
                 double rho_i = 0, vol_i = 0 ;
                 if (rho_d != 1e-200) {
                     for (int s=0; s<Ns; s++) {
                         double rho_is = max(rho_ice(i,j,s*Nd + k), 0.) ;
                         rho_i += rho_is ;
                         vol_i += rho_is/(rho_d * rho_mi[s]) ;
+                    }
+                    if (rho_i > max_ice_to_dust*rho_d) {
+                        double f = max_ice_to_dust*rho_d / rho_i ;
+                        rho_i *= f ;
+                        vol_i *= f ;
                     }
                 }
                 double rho_1 = (vol_i + 1./rho_ms);
