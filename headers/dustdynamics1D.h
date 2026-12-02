@@ -61,6 +61,18 @@ class DustDyn1D {
 
     private:
 
+        // Fill the ghost cells of W and compute the donor-cell (van_leer=false)
+        // or Van Leer fluxes. D is indexed by entry k % D.Nd, so one call covers
+        // every species of a tracer (the ice with the dust's D, the vapours
+        // with a 1-wide D).
+        void compute_fluxes(Grid& g, Field3DRef<Prims1D> W, const Field<Prims1D>& W_g,
+                            Field3DRef<double> flux, Field3DConstRef<double> D, bool van_leer) ;
+
+        // One step of the dust without tracers; update_vel(W) sets the dust
+        // velocities of W
+        template<class VelUpdate>
+        void dust_step(Grid& g, Field3D<Prims1D>& W_d, Field<Prims1D>& W_g, double dt, VelUpdate update_vel) ;
+
         Field3DRef<double> _D;
         FieldConstRef<double> _cs;
         Star& _star;
