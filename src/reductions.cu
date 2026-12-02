@@ -31,23 +31,27 @@ double norm2(const CudaArray<double>& x, int n) {
 // rather than warp shuffles so that it does not depend on the warp size.
 const int sum_species_cells = 8 ;
 
-__global__ void _sum_species(GridRef g, Field3DConstRef<double> in, FieldRef<double> out) {
+// Sums the nseg segments of seglen entries of each cell:
+//   out(i,j,s) = sum_{k<seglen} in(i,j,s*seglen + k)
+// Each (cell, segment) pair is one "row" handled by 32 threads.
+__global__ void _sum_species(GridRef g, Field3DConstRef<double> in, int nseg, int seglen, Field3DRef<double> out) {
 
     __shared__ double buf[sum_species_cells][32] ;
 
     int NZ = g.Nphi + 2*g.Nghost ;
-    int ncell = (g.NR + 2*g.Nghost) * NZ ;
+    int nrow = (g.NR + 2*g.Nghost) * NZ * nseg ;
 
     // The loop bounds are the same for every thread in the block, as all of
     // them must reach the __syncthreads.
-    for (int c0=blockIdx.x*blockDim.y; c0<ncell; c0+=blockDim.y*gridDim.x) {
-        int c = c0 + threadIdx.y ;
+    for (int r0=blockIdx.x*blockDim.y; r0<nrow; r0+=blockDim.y*gridDim.x) {
+        int r = r0 + threadIdx.y ;
+        int c = r / nseg, s = r % nseg ;
         int i = c / NZ, j = c % NZ ;
 
         double sum = 0 ;
-        if (c < ncell)
-            for (int k=threadIdx.x; k<in.Nd; k+=blockDim.x)
-                sum += in(i,j,k) ;
+        if (r < nrow)
+            for (int k=threadIdx.x; k<seglen; k+=blockDim.x)
+                sum += in(i,j,s*seglen + k) ;
         buf[threadIdx.y][threadIdx.x] = sum ;
         __syncthreads() ;
 
@@ -56,20 +60,30 @@ __global__ void _sum_species(GridRef g, Field3DConstRef<double> in, FieldRef<dou
                 buf[threadIdx.y][threadIdx.x] += buf[threadIdx.y][threadIdx.x + n] ;
             __syncthreads() ;
         }
-        if (c < ncell && threadIdx.x == 0)
-            out(i,j) = buf[threadIdx.y][0] ;
+        if (r < nrow && threadIdx.x == 0)
+            out(i,j,s) = buf[threadIdx.y][0] ;
         __syncthreads() ;
     }
 }
 
-void sum_species(const Grid& g, const Field3D<double>& in, Field<double>& out) {
+static void _launch_sum_species(const Grid& g, Field3DConstRef<double> in, int nseg, int seglen, Field3DRef<double> out) {
 
-    int ncell = (g.NR + 2*g.Nghost) * (g.Nphi + 2*g.Nghost) ;
+    int nrow = (g.NR + 2*g.Nghost) * (g.Nphi + 2*g.Nghost) * nseg ;
     dim3 threads(32, sum_species_cells) ;
-    int blocks = (ncell + sum_species_cells - 1) / sum_species_cells ;
+    int blocks = (nrow + sum_species_cells - 1) / sum_species_cells ;
 
-    _sum_species<<<blocks, threads>>>(g, in, out) ;
+    _sum_species<<<blocks, threads>>>(g, in, nseg, seglen, out) ;
     check_CUDA_errors("Reduction::sum_species") ;
+}
+
+void sum_species(const Grid& g, const Field3D<double>& in, Field<double>& out) {
+    _launch_sum_species(g, in, 1, in.Nd, Field3DRef<double>(out)) ;
+}
+
+void sum_species(const Grid& g, const Field4D<double>& in, Field3D<double>& out) {
+    if (out.Nd != in.Ns)
+        throw std::invalid_argument("Reduction::sum_species: out must have one entry per species") ;
+    _launch_sum_species(g, in.flat(), in.Ns, in.Nd, out) ;
 }
 
 } // namespace Reduction

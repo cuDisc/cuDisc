@@ -49,7 +49,7 @@ __global__ void _calc_rho_kappa(GridRef g, Field3DConstRef<Prims> qd, FieldConst
 } 
 
 __global__ void _calc_rho_kappa_ice(GridRef g, Field3DConstRef<Prims> qd, FieldConstRef<Prims> wg, 
-                                DSHARP_opacsRef opacs, Field3DRef<double> rhokabs, Field3DRef<double> rhoksca, MoleculeRef mol) {
+                                DSHARP_opacsRef opacs, Field3DRef<double> rhokabs, Field3DRef<double> rhoksca, MoleculesRef mol) {
 
     int k = threadIdx.x + blockIdx.x*blockDim.x ;
     int j = threadIdx.y + blockIdx.y*blockDim.y ;
@@ -61,8 +61,8 @@ __global__ void _calc_rho_kappa_ice(GridRef g, Field3DConstRef<Prims> qd, FieldC
         double rhok_dust_sca = 0;
 
         for (int l=0; l<opacs.n_a; l++) { 
-            rhok_dust_abs += (qd(i,j,l).rho + mol.ice(i,j,l))*opacs.k_abs(l,k);
-            rhok_dust_sca += (qd(i,j,l).rho + mol.ice(i,j,l))*opacs.k_sca(l,k);
+            rhok_dust_abs += (qd(i,j,l).rho + mol.ice_total(i,j,l))*opacs.k_abs(l,k);
+            rhok_dust_sca += (qd(i,j,l).rho + mol.ice_total(i,j,l))*opacs.k_sca(l,k);
         }
 
         rhokabs(i,j,k) = wg(i,j).rho*opacs.k_abs_g(k) + rhok_dust_abs;
@@ -108,7 +108,7 @@ __global__ void _calc_rho_tot(GridRef g, Field3DConstRef<Prims> wd, FieldConstRe
     }
 } 
 
-__global__ void _calc_rho_tot_ice(GridRef g, Field3DConstRef<Prims> wd, FieldConstRef<Prims> wg, MoleculeRef mol, FieldRef<double> rho_tot) {
+__global__ void _calc_rho_tot_ice(GridRef g, Field3DConstRef<Prims> wd, FieldConstRef<Prims> wg, MoleculesRef mol, FieldRef<double> rho_tot) {
 
     int j = threadIdx.y + blockIdx.y*blockDim.y ;
     int i = threadIdx.z + blockIdx.z*blockDim.z ;
@@ -117,9 +117,9 @@ __global__ void _calc_rho_tot_ice(GridRef g, Field3DConstRef<Prims> wd, FieldCon
 
         double rho_tot_temp = 0.;
         for (int k=0; k<wd.Nd; k++) {
-            rho_tot_temp += wd(i,j,k).rho + mol.ice(i,j,k);
+            rho_tot_temp += wd(i,j,k).rho + mol.ice_total(i,j,k);
         }    
-        rho_tot(i,j) = wg(i,j).rho + rho_tot_temp + mol.vap(i,j);
+        rho_tot(i,j) = wg(i,j).rho + rho_tot_temp + mol.vap_total(i,j);
 
     }
 } 
@@ -211,7 +211,7 @@ void calculate_total_rhokappa(Grid& g, Field3D<double>& rho_d, Field<Prims>& wg,
 }
 
 void calculate_total_rhokappa(Grid& g, Field3D<Prims>& qd, Field<Prims>& wg, Field<double>& rho_tot, DSHARP_opacs& opacs,
-                                    Field3D<double>& rhokappa_abs, Field3D<double>& rhokappa_sca, Molecule& mol) {
+                                    Field3D<double>& rhokappa_abs, Field3D<double>& rhokappa_sca, Molecules& mol) {
 
     int nk = 1 ;
     while (nk < opacs.n_lam && nk < 32)

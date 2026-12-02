@@ -20,7 +20,13 @@ namespace Reduction {
      * The order of the sum is fixed, so the results are reproducible.
      */
     void sum_species(const Grid& g, const Field3D<double>& in, Field<double>& out) ;
-    
+
+    /* The same for each species s of a 4D field, for every cell:
+     *   out(i,j,s) = sum_k in(i,j,s,k)
+     * out must have in.Ns entries per cell.
+     */
+    void sum_species(const Grid& g, const Field4D<double>& in, Field3D<double>& out) ;
+
     void volume_integrate_Z(const Grid& g, const Field<double>& in, CudaArray<double>& result) ;
     void volume_integrate_Z_cpu(const Grid& g, const Field<double>& in, CudaArray<double>& result) ;
 

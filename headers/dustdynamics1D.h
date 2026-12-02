@@ -29,7 +29,7 @@ inline __host__ __device__ double get_rho(const Prims1D& w) { return w.Sig ; }
 inline __host__ __device__ double& get_rho(Prims1D& w) { return w.Sig ; }
 
 struct Prims ;
-class Molecule ;
+class Molecules ;
 
 template<bool use_full_stokes=false>
 class DustDyn1D {
@@ -55,11 +55,30 @@ class DustDyn1D {
         }
 
         void operator() (Grid& g, Field3D<Prims1D>& W_d, Field<Prims1D>& W_g, double dt) ;
-        void operator() (Grid& g, Field3D<Prims1D>& W_d, Field<Prims1D>& W_g, Molecule& mol, Field3D<double>& D_vap, double dt, SizeGrid& sizes) ;
+        void operator() (Grid& g, Field3D<Prims1D>& W_d, Field<Prims1D>& W_g, Molecules& mol, Field3D<double>& D_vap, double dt, SizeGrid& sizes) ;
         void operator() (Grid& g, Grid& g2D, Field3D<Prims1D>& W_d, Field<Prims1D>& W_g, Field<Prims>& W_g2D, double dt) ;
         double get_CFL_limit(const Grid& g, const Field3D<Prims1D>& W_d, const Field<Prims1D>& W_g) ;
+        // Including the vapour, which moves with the gas and diffuses with D_vap
+        double get_CFL_limit(const Grid& g, const Field3D<Prims1D>& W_d, const Field<Prims1D>& W_g,
+                             const Molecules& mol, const Field3D<double>& D_vap) ;
 
     private:
+
+        // Fill the ghost cells of W and compute the donor-cell (van_leer=false)
+        // or Van Leer fluxes. D is indexed by entry k % D.Nd, so one call covers
+        // every species of a tracer (the ice with the dust's D, the vapours
+        // with a 1-wide D).
+        void compute_fluxes(Grid& g, Field3DRef<Prims1D> W, const Field<Prims1D>& W_g,
+                            Field3DRef<double> flux, Field3DConstRef<double> D, bool van_leer) ;
+
+        // One step of the dust without tracers; update_vel(W) sets the dust
+        // velocities of W
+        template<class VelUpdate>
+        void dust_step(Grid& g, Field3D<Prims1D>& W_d, Field<Prims1D>& W_g, double dt, VelUpdate update_vel) ;
+
+        // Time step limit, including the vapour vap (which may have no entries)
+        double CFL_limit(const Grid& g, const Field3D<Prims1D>& W_d, const Field<Prims1D>& W_g,
+                         Field3DConstRef<double> vap, Field3DConstRef<double> D_vap) ;
 
         Field3DRef<double> _D;
         FieldConstRef<double> _cs;
