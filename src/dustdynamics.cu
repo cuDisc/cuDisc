@@ -1029,15 +1029,32 @@ __global__ void _update_tracer_vap(GridRef g, Field3DRef<Prims> w_trac, Molecule
 
 }
 
-__global__ void _copy_dust_vels(GridRef g, Field3DRef<Prims> wd, Field4DRef<Prims> wtrac, Field4DRef<Quants> qtrac) {
+/* _copy_dust_vels
+ *
+ * Set the ice primitives for the Van Leer stage: densities from the half-step
+ * update, velocities from the dust.
+ *
+ * The half-step update writes only interior cells, so the ghost densities in
+ * qtrac are empty. Ghosts at externally set boundaries therefore keep the
+ * densities _init_tracer_prims copied from mol.ice (the caller's values);
+ * otherwise ice crossing those boundaries would be lost. Elsewhere the ghost
+ * densities are copied as before: no flux passes those faces except outflow.
+ */
+__global__ void _copy_dust_vels(GridRef g, Field3DRef<Prims> wd, Field4DRef<Prims> wtrac, Field4DRef<Quants> qtrac, int bound) {
 
     Stride t = stride3D() ;
 
     for (int i=t.i; i<g.NR+2*g.Nghost; i+=t.di) {
+        bool ext_R = (i < g.Nghost && (bound & BoundaryFlags::set_ext_R_inner)) ||
+                     (i >= g.NR+g.Nghost && (bound & BoundaryFlags::set_ext_R_outer)) ;
         for (int j=t.j; j<g.Nphi+2*g.Nghost; j+=t.dj) {
+            bool ext = ext_R ||
+                       (j < g.Nghost && (bound & BoundaryFlags::set_ext_Z_inner)) ||
+                       (j >= g.Nphi+g.Nghost && (bound & BoundaryFlags::set_ext_Z_outer)) ;
             for (int k=t.k; k<wd.Nd; k+=t.dk) {
                 for (int s=0; s<wtrac.Ns; s++) {
-                    wtrac(i,j,s,k).rho = qtrac(i,j,s,k).rho;
+                    if (!ext)
+                        wtrac(i,j,s,k).rho = qtrac(i,j,s,k).rho;
                     for (int l=1; l<4; l++) {
                         wtrac(i,j,s,k)[l] = wd(i,j,k)[l];
                     }
@@ -1116,7 +1133,7 @@ void DustDynamics::operator() (Grid& g, Field3D<Prims>& w_dust, const Field<Prim
 
     // Copy dust velocities to tracers
     set_dust_boundaries(g, w_dust, _boundary, L.blocks, L.threads);
-    _copy_dust_vels<<<L.blocks,L.threads>>>(g, w_dust, w_trac, q_mids_trac);
+    _copy_dust_vels<<<L.blocks,L.threads>>>(g, w_dust, w_trac, q_mids_trac, _boundary);
     check_CUDA_errors("_copy_dust_vels") ;
 
     fix_negative_density<Prims>(g, w_trac.flat(), w_gas, 1e-100*_floor);
