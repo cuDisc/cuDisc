@@ -20,14 +20,14 @@ class SimpleErosion {
    : _Xi(Xi), _eta(eta), _m_min(m_min)
     {} ;
 
+  // Mass removed from the target (the larger body)
+  double eroded_mass(double m_i, double m_j) const {
+    return std::min(_Xi * std::min(m_i, m_j), std::max(m_i, m_j)) ;
+  }
+
   // Mass of the remnant body
   double remnant_mass(double m_i, double m_j) const {
-    // Maxmimum mass of erosion/fragmentation products
-    double m_max = std::max(m_i, m_j) ;
-    double m_erode = std::min(_Xi * std::min(m_i, m_j), m_max) ;
-
-    // Remnant mass
-    return m_max - m_erode ;
+    return std::max(m_i, m_j) - eroded_mass(m_i, m_j) ;
   }
   
   // Scale parameter for mass distribution

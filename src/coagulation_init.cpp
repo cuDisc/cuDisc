@@ -27,6 +27,7 @@ void CoagulationRate<Kernel,Fragments>::_set_coagulation_properties() {
             if (k >= size) {
                 _cache.index(i, j).coag = size;
                 _cache.Cijk(i, j).coag = 0;
+                _cache.Cijk(i, j).coag_up = 0;
                 continue;
             }
 
@@ -51,6 +52,10 @@ void CoagulationRate<Kernel,Fragments>::_set_coagulation_properties() {
                 m_l = _m[k - 1];
 
             _cache.Cijk(i, j).coag = (m_u - mass_tot) / (m_u - m_l);
+            // 1 - coag: (mass_tot - m_l) formed as (m_max - m_l) + m_min, which is
+            // exact when m_l = m_max (the product stays in the larger grain's bin)
+            double m_max = std::max<double>(_m[i], _m[j]), m_min = std::min<double>(_m[i], _m[j]) ;
+            _cache.Cijk(i, j).coag_up = ((m_max - m_l) + m_min) / (m_u - m_l);
 
             assert(m_u >= mass_tot);
             assert(m_l <= mass_tot);
@@ -86,10 +91,18 @@ void CoagulationRate<Kernel,Fragments>::_set_fragment_properties(Fragments fragm
             _cache.index(i, j).frag = index(mass_scale) ;
 
             /* Remnants */
-            _cache.Cijk(i, j).remnant = fragments.remnant_mass(_m[i], _m[j]);
+            // The eroded mass is kept as well as the remnant, and eps is formed from it:
+            // (m_{k+1} - m_rem) = (m_{k+1} - m_max) + m_erode is exact when the remnant
+            // lies just below the target's own bin (k+1 = bin of m_max), where m_rem
+            // itself carries a round-off error larger than the eroded mass.
+            double m_max = std::max<double>(_m[i], _m[j]) ;
+            double m_erode = fragments.eroded_mass(_m[i], _m[j]) ;
+            _cache.Cijk(i, j).erode = m_erode ;
+            _cache.Cijk(i, j).remnant = m_max - m_erode ;
             _cache.index(i, j).remnant = index(_cache.Cijk(i, j).remnant) ;
             if (_cache.index(i, j).remnant < size-1) {
-                _cache.Cijk(i,j).eps = std::min(1.,(_m[_cache.index(i, j).remnant + 1] - _cache.Cijk(i, j).remnant) / (_m[_cache.index(i, j).remnant + 1] - _m[_cache.index(i, j).remnant]));
+                int kr = _cache.index(i, j).remnant ;
+                _cache.Cijk(i,j).eps = std::min(1.,((_m[kr + 1] - m_max) + m_erode) / (_m[kr + 1] - _m[kr]));
             }
             else {_cache.Cijk(i,j).eps = 1.;}
             assert(_cache.index(i, j).remnant <= std::max(i, j));

@@ -38,8 +38,13 @@ class CoagulationCache {
     struct id {
         int coag, frag, remnant ;
     } ;
+    // coag:    mass fraction of a coagulation product put in the lower bin, index.coag
+    // coag_up: 1 - coag, computed without cancellation (it is O(m_j/m_i) when a
+    //          body sweeps up a much smaller grain and stays in its own bin)
+    // remnant: remnant mass; erode: mass eroded from the target (= m_max - remnant)
+    // eps:     mass fraction of the remnant put in the lower bin, index.remnant
     struct coeff {
-        double coag, remnant, eps ;
+        double coag, remnant, eps, coag_up, erode ;
     } ;
 
     id& index(int i, int j) {
