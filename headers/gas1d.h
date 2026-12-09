@@ -50,6 +50,24 @@ void calc_gas_velocities_parameterised(Grid& g, CudaArray<double>& Sig_g, Field<
 void calc_gas_velocities(Grid& g, CudaArray<double>& Sig_g, Field<Prims>& wg, Field<double>& cs2, CudaArray<double>& nu, double alpha, Star& star, int bound, double floor, double cav=0.) ;
 
 /**
+ * Calculates the gas radial velocity from the leading order (thin-disc) term as in appendix of Philippov & Rafikov (2017), using a 2D nu(i,j):
+ * TLDR: Replace terms that are d/dR with Omega = Omega_K but keep d/dZ terms.
+ *
+ *  vR = 2 tau / (rho R Omega_K)
+ *  tau = -(3/2R) d_R(R^2 rho nu Omega_K) + R^2 d_Z(rho nu d_Z Omega)
+ *
+ * full_keplerian = true sets d_Z Omega = 0, dropping the vertical stress (d/dZ term). Assumes a reflecting midplane.
+ * The azimuthal velocity is still calculated from the full temperature profile.
+ */
+void calc_gas_velocities_leading(Grid& g, Field<Prims>& wg, Field<double>& cs2, const Field<double>& nu, Star& star, int bound, double floor, double cav=0., bool full_keplerian=false) ;
+
+/**
+ * Same as above calculation but overloaded to allow for a 1D nu, the same at every height.
+ */
+void calc_gas_velocities_leading(Grid& g, Field<Prims>& wg, Field<double>& cs2, CudaArray<double>& nu, Star& star, int bound, double floor, double cav=0., bool full_keplerian=false) ;
+
+
+/**
  * Calculates the gas radial velocity using a parameterised temperature profile:
  * 
  * T = (6.25e-3 * Lstar / (pi r^2 sigma_SB)^0.25

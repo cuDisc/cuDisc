@@ -1772,3 +1772,148 @@ void calc_vR_gas_eq(Grid& g, Field<Prims>& W_g, CudaArray<double>& Sig_g, CudaAr
     check_CUDA_errors("_calc_vR_eq");
 
 }
+/*
+Calculate vRs using the leading order gas radial velocity formula from Takeuchi & Lin (2002) and Philippov & Rafikov (2017).
+*/
+
+//
+//   v_R = 2/(rho R Omega_K) [ -(3/2R) d_R F + R^2 d_Z G ]
+//   F   = R^2 rho nu Omega_K   (= R^2 alpha P)
+//   G   = rho nu d_Z Omega     (= alpha P d_Z ln Omega to leading order)
+//
+__global__ void _lo_fields(GridRef g, FieldRef<Prims> wg, FieldConstRef<double> nu, double GMstar, FieldRef<double> F) {
+
+    int iidx = threadIdx.x + blockIdx.x*blockDim.x ;
+    int jidx = threadIdx.y + blockIdx.y*blockDim.y ;
+    int istride = gridDim.x * blockDim.x ;
+    int jstride = gridDim.y * blockDim.y ;
+
+    for (int i=iidx; i<g.NR+2*g.Nghost; i+=istride) {
+        for (int j=jidx; j<g.Nphi+2*g.Nghost; j+=jstride) {
+            int jj = (j < g.Nghost) ? 2*g.Nghost-1-j : j ;
+            double R = g.Rc(i) ;
+            double OmK = sqrt(GMstar/(R*R*R)) ;
+            F(i,j) = R*R * wg(i,jj).rho * nu(i,jj) * OmK ;
+        }
+    }
+}
+
+// G = rho nu d_Z Omega, with d_Z Omega = (1/R) d_Z v_phi (as _calc_T takes it).
+__global__ void _lo_vertical_shear(GridRef g, FieldConstRef<double> vphig, FieldRef<Prims> wg,
+                                   FieldConstRef<double> nu, FieldRef<double> G) {
+
+    int iidx = threadIdx.x + blockIdx.x*blockDim.x ;
+    int jidx = threadIdx.y + blockIdx.y*blockDim.y ;
+    int istride = gridDim.x * blockDim.x ;
+    int jstride = gridDim.y * blockDim.y ;
+
+    for (int i=iidx+g.Nghost; i<g.NR+g.Nghost; i+=istride) {
+        for (int j=jidx+g.Nghost; j<g.Nphi+2*g.Nghost-1; j+=jstride) {
+            G(i,j) = wg(i,j).rho * nu(i,j) * slope2OZ(g, vphig, i, j) / g.Rc(i) ;
+        }
+    }
+}
+
+// d_Z Omega is odd in Z, so the ghost cells below the midplane get minus their mirror cell's G.
+__global__ void _lo_mirror_odd(GridRef g, FieldRef<double> G) {
+
+    int iidx = threadIdx.x + blockIdx.x*blockDim.x ;
+    int istride = gridDim.x * blockDim.x ;
+
+    for (int i=iidx; i<g.NR+2*g.Nghost; i+=istride) {
+        for (int j=0; j<g.Nghost; j++)
+            G(i,j) = -G(i, 2*g.Nghost-1-j) ;
+    }
+}
+
+// v_R = 2 tau / (rho R Omega_K), tau = -(3/2R) d_R F + R^2 d_Z G. 
+__global__ void _lo_vr(GridRef g, FieldConstRef<double> F, FieldConstRef<double> G, FieldRef<Prims> wg,
+                       double GMstar, double floor, int nbuffer, double cav, bool full_keplerian) {
+
+    int iidx = threadIdx.x + blockIdx.x*blockDim.x ;
+    int jidx = threadIdx.y + blockIdx.y*blockDim.y ;
+    int istride = gridDim.x * blockDim.x ;
+    int jstride = gridDim.y * blockDim.y ;
+
+    for (int i=iidx+g.Nghost+nbuffer; i<g.NR+g.Nghost-nbuffer; i+=istride) {
+        for (int j=jidx+g.Nghost; j<g.Nphi+g.Nghost-nbuffer; j+=jstride) {
+
+            if (wg(i,j).rho < 50.*floor || g.Rc(i) < cav) {
+                wg(i,j).v_R = 0. ;
+                continue ;
+            }
+            double s = g.sin_th_c(j), c = g.cos_th_c(j) ;
+            double dZ_F = slope2OZ(g, F, i, j) ;
+            double dR_F = (slope4Or(g, F, i, j) - s*dZ_F) / c ;
+            double R = g.Rc(i) ;
+            double OmK = sqrt(GMstar/(R*R*R)) ;
+            double tau = -1.5/R * dR_F ;
+            if (!full_keplerian)
+                tau += R*R * slope2OZ(g, G, i, j) ;
+            wg(i,j).v_R = 2.*tau / (wg(i,j).rho * R * OmK) ;
+        }
+    }
+}
+/**
+ * Calculates the gas velocities with v_R using a 2D nu(i,j).
+ * full_keplerian = true drops the dZ derivative term. v_phi is from the full temperature profile.
+ */
+void calc_gas_velocities_leading(Grid& g, Field<Prims>& wg, Field<double>& cs2,
+                                 const Field<double>& nu, Star& star, int bound, double floor, double cav,
+                                 bool full_keplerian) {
+
+    Field<double> p = create_field<double>(g);
+    Field<double> vphig = create_field<double>(g);
+    Field<double> F = create_field<double>(g);
+    Field<double> G = create_field<double>(g);
+
+    dim3 threads(16,16) ;
+    dim3 blocks((g.NR + 2*g.Nghost+15)/16,(g.Nphi + 2*g.Nghost+15)/16) ;
+    int buff = 0;
+    int vrbuff = 4;
+
+    // Calc v_phi from true profile
+
+    _calc_p<<<blocks,threads>>>(g, wg, cs2, p);
+    _calc_vphi<<<blocks,threads>>>(g, p, wg, vphig, star.GM, floor, buff, cav);
+    _set_v_bounds<<<blocks,threads>>>(g, wg, bound, 2, buff);
+    _set_vphi_bounds<<<blocks,threads>>>(g, vphig, bound);
+
+    // Calc v_R from the leading-order torque
+
+    _lo_fields<<<blocks,threads>>>(g, wg, nu, star.GM, F);
+    if (!full_keplerian) {
+        _lo_vertical_shear<<<blocks,threads>>>(g, vphig, wg, nu, G);
+        _lo_mirror_odd<<<(g.NR + 2*g.Nghost+63)/64, 64>>>(g, G);
+    }
+    _lo_vr<<<blocks,threads>>>(g, F, G, wg, star.GM, floor, vrbuff, cav, full_keplerian);
+    _set_v_bounds<<<blocks,threads>>>(g, wg, bound, 1, vrbuff);
+}
+
+// Allows a 1D nu: copies nu1D[i] into every cell of column i, so nu(i,j) = nu1D[i].
+__global__ void _lo_nu_to_2D(GridRef g, const double* nu1D, FieldRef<double> nu) {
+
+    int iidx = threadIdx.x + blockIdx.x*blockDim.x ;
+    int jidx = threadIdx.y + blockIdx.y*blockDim.y ;
+    int istride = gridDim.x * blockDim.x ;
+    int jstride = gridDim.y * blockDim.y ;
+
+    for (int i=iidx; i<g.NR+2*g.Nghost; i+=istride) {
+        for (int j=jidx; j<g.Nphi+2*g.Nghost; j+=jstride) {
+            nu(i,j) = nu1D[i] ;
+        }
+    }
+}
+
+// Wrapper for allowing a 1D nu input.
+void calc_gas_velocities_leading(Grid& g, Field<Prims>& wg, Field<double>& cs2, CudaArray<double>& nu,
+                                 Star& star, int bound, double floor, double cav, bool full_keplerian) {
+
+    Field<double> nu2D = create_field<double>(g);
+
+    dim3 threads(16,16) ;
+    dim3 blocks((g.NR + 2*g.Nghost+15)/16,(g.Nphi + 2*g.Nghost+15)/16) ;
+
+    _lo_nu_to_2D<<<blocks,threads>>>(g, nu.get(), nu2D);
+    calc_gas_velocities_leading(g, wg, cs2, nu2D, star, bound, floor, cav, full_keplerian);
+}
