@@ -5,6 +5,7 @@
 #include <sstream>
 #include <fstream>
 #include <filesystem>
+#include <stdexcept>
 
 #include "dustdynamics.h"
 #include "grid.h"
@@ -37,34 +38,33 @@ Grid::Grid(Grid::params p)
     _V  = make_CudaArray<double>(NR + 2*Nghost) ;
 
 
+    // Cell edges are computed directly from their index (no running products,
+    // so round-off does not accumulate), and the active domain is exactly
+    // [Rmin, Rmax].
     switch(p.R_spacing) {
       double dR ;
       case RadialSpacing::linear:
         dR = (p.Rmax - p.Rmin) / NR ;
-        _Re[0] = p.Rmin - Nghost * dR ;
-        for (int i=0; i < NR + 2*Nghost; i++) {
-            _Re[i+1] = p.Rmin + (i+1 - Nghost) * dR ;
-            _Rc[i] = centroid(_Re[i],  _Re[i+1]) ;
-        }
+        for (int i=0; i < NR + 2*Nghost + 1; i++)
+            _Re[i] = p.Rmin + (i - Nghost) * dR ;
         break ;
       case RadialSpacing::log:
+        // Uniform in log(R): R_e = Rmin (Rmax/Rmin)^((i-Nghost)/NR)
         dR = std::log(p.Rmax/p.Rmin) / NR ;
-        _Re[0] = p.Rmin / std::pow(1+dR, Nghost) ;
-        for (int i=0; i < NR + 2*Nghost; i++) {
-            _Re[i+1] = _Re[i] * (1 + dR) ;
-            _Rc[i] = centroid(_Re[i],  _Re[i+1]) ;
-        }
-        break ; 
+        for (int i=0; i < NR + 2*Nghost + 1; i++)
+            _Re[i] = p.Rmin * std::exp((i - Nghost) * dR) ;
+        break ;
       case RadialSpacing::power:
         dR = (std::pow(p.Rmax,p.R_power) - std::pow(p.Rmin,p.R_power)) / NR ;
-        _Re[0] = std::pow(std::pow(p.Rmin,p.R_power) - Nghost*dR, 1./p.R_power)  ;
+        for (int i=0; i < NR + 2*Nghost + 1; i++)
+            _Re[i] = std::pow(std::pow(p.Rmin,p.R_power) + (i - Nghost)*dR, 1./p.R_power);
         if (std::isnan(_Re[0])) {throw std::runtime_error("Inner radial edge < 0: either increase NR, decrease exponent, or increase Rmin") ;}
-        for (int i=0; i < NR + 2*Nghost; i++) {
-            _Re[i+1] = std::pow(std::pow(p.Rmin,p.R_power) + (i+1 - Nghost)*dR, 1./p.R_power);
-            _Rc[i] = centroid(_Re[i],  _Re[i+1]) ;
-        }
-        break ; 
+        break ;
     } ;
+    _Re[Nghost] = p.Rmin ;
+    _Re[NR + Nghost] = p.Rmax ;
+    for (int i=0; i < NR + 2*Nghost; i++)
+        _Rc[i] = centroid(_Re[i],  _Re[i+1]) ;
 
 
     // Step 1: Theta grid:
@@ -172,6 +172,35 @@ Grid::Grid(Grid::params p)
         }
         break ;
       
+      case ThetaSpacing::sinh: {
+        // theta_e = theta_s sinh(xi) with xi uniform: cells of ~theta_s dxi near
+        // theta = 0 (|theta| < theta_s), log-spaced cells (dtheta/theta ~ dxi) above.
+        // For theta_min = 0 the ghost cells are the mirror image of the first
+        // interior cells (sinh is odd).
+        double th_s = p.theta_sinh_scale ;
+        if (!(th_s > 0)) 
+            throw std::invalid_argument("ThetaSpacing::sinh needs theta_sinh_scale > 0") ;
+        double xi0 = std::asinh(p.theta_min/th_s) ;
+        double dxi = (std::asinh(p.theta_max/th_s) - xi0) / Nphi ;
+
+        for (int i=0; i < Nphi + 2*Nghost + 1; i++) {
+            double th = th_s * std::sinh(xi0 + (i - Nghost)*dxi) ;
+            if (i == Nghost) th = p.theta_min ;
+            if (i == Nphi + Nghost) th = p.theta_max ;
+            _sin_theta_e[i] = std::sin(th) ;
+            _cos_theta_e[i] = std::cos(th) ;
+            _tan_theta_e[i] = std::tan(th) ;
+        }
+        for (int i=0; i < Nphi + 2*Nghost; i++) {
+            _tan_theta_c[i] = 0.5*(_tan_theta_e[i+1] + _tan_theta_e[i]) ;
+            th0 = std::atan(_tan_theta_c[i]) ;
+
+            _sin_theta_c[i] = std::sin(th0) ;
+            _cos_theta_c[i] = std::cos(th0) ;
+        }
+        break ;
+      }
+
       case ThetaSpacing::subdiv:
         dt = (p.theta_max + p.theta_subdiv - 2*p.theta_min) / Nphi ;
         th0 = p.theta_min - Nghost * (dt/2.) ;
