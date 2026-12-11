@@ -166,9 +166,9 @@ void compute_total_density(Grid& g, Field<Prims>& w_g, Field3D<Prims>& w_d, Fiel
         for (int j=0; j<g.Nphi + 2*g.Nghost; j++) {   
             double rho_tot_temp = 0.;
             for (int k=0; k<w_d.Nd; k++) {
-                rho_tot_temp += w_d(i,j,k).rho + mol.ice(i,j,k);
+                rho_tot_temp += w_d(i,j,k).rho + mol.ice(i,j,0,k);
             }    
-            rho_tot(i,j) = w_g(i,j).rho + rho_tot_temp + mol.vap(i,j);
+            rho_tot(i,j) = w_g(i,j).rho + rho_tot_temp + mol.vap(i,j,0);
         }
     }
 }
@@ -451,9 +451,9 @@ int main() {
 
         for (int i=0; i<g.NR+2*g.Nghost; i++) {
             for (int j=0; j<g.Nphi+2*g.Nghost; j++) {
-                CO.vap(i,j) = ((2.*Ws_g(i,j).rho/(2.4*m_H) * 1.e-4)*28*m_H);
+                CO.vap(i,j,0) = ((2.*Ws_g(i,j).rho/(2.4*m_H) * 1.e-4)*28*m_H);
                 for (int k=0; k<Ws_d.Nd; k++) {
-                    CO.ice(i,j,k) = 1e-300;
+                    CO.ice(i,j,0,k) = 1e-300;
                 }
             }
         }

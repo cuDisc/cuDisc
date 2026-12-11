@@ -461,11 +461,16 @@ __global__ void _copy_rho_forwards(GridRef g, Field3DRef<T> ws, FieldRef<T> wg, 
 
     for (int i=iidx+g.Nghost; i<g.NR+g.Nghost; i+=istride) {
         for (int j=jidx+g.Nghost; j<g.Nphi+g.Nghost; j+=jstride) { 
-            for (int k=kidx; k<ws.Nd; k+=kstride) { 
-                rhos(i,j,k) = max(ws(i,j,k)[0]-floor*wg(i,j)[0], 0.);
-                rhos_tr(i,j,k) = max(rho_ice(i,j,k)-1e-100*floor*wg(i,j)[0], 0.);
-                if (rhos(i,j,k) < floor*wg(i,j)[0]) {
-                    rhos_tr(i,j,k) = 0.;
+            // n runs over the tracers (rho_ice holds the size bins of ws
+            // for each species in turn), k is the size bin
+            for (int n=kidx; n<rho_ice.Nd; n+=kstride) { 
+                int k = n % ws.Nd ;
+                double rho_k = max(ws(i,j,k)[0]-floor*wg(i,j)[0], 0.);
+                if (n < ws.Nd)
+                    rhos(i,j,k) = rho_k;
+                rhos_tr(i,j,n) = max(rho_ice(i,j,n)-1e-100*floor*wg(i,j)[0], 0.);
+                if (rho_k < floor*wg(i,j)[0]) {
+                    rhos_tr(i,j,n) = 0.;
                 }
             }
         }
@@ -484,9 +489,10 @@ __global__ void _copy_rho_backwards(GridRef g, Field3DRef<T> ws, FieldRef<T> wg,
 
     for (int i=iidx+g.Nghost; i<g.NR+g.Nghost; i+=istride) {
         for (int j=jidx+g.Nghost; j<g.Nphi+g.Nghost; j+=jstride) { 
-            for (int k=kidx; k<ws.Nd; k+=kstride) { 
-                ws(i,j,k)[0] = rhos(i,j,k) + floor*wg(i,j)[0]; 
-                rho_ice(i,j,k) = rhos_tr(i,j,k) + 1e-100*floor*wg(i,j)[0]; 
+            for (int n=kidx; n<rho_ice.Nd; n+=kstride) { 
+                if (n < ws.Nd)
+                    ws(i,j,n)[0] = rhos(i,j,n) + floor*wg(i,j)[0]; 
+                rho_ice(i,j,n) = rhos_tr(i,j,n) + 1e-100*floor*wg(i,j)[0]; 
             }
         }
     }
@@ -505,11 +511,14 @@ __global__ void _copy_rho_forwards(GridRef g, Field3DRef<double> ws, FieldRef<do
 
     for (int i=iidx+g.Nghost; i<g.NR+g.Nghost; i+=istride) {
         for (int j=jidx+g.Nghost; j<g.Nphi+g.Nghost; j+=jstride) { 
-            for (int k=kidx; k<ws.Nd; k+=kstride) { 
-                rhos(i,j,k) = max(ws(i,j,k)-floor*wg(i,j), 0.);
-                rhos_tr(i,j,k) = max(rho_ice(i,j,k)-1e-100*floor*wg(i,j), 0.);
-                if (rhos(i,j,k) < floor*wg(i,j)) {
-                    rhos_tr(i,j,k) = 0.;
+            for (int n=kidx; n<rho_ice.Nd; n+=kstride) { 
+                int k = n % ws.Nd ;
+                double rho_k = max(ws(i,j,k)-floor*wg(i,j), 0.);
+                if (n < ws.Nd)
+                    rhos(i,j,k) = rho_k;
+                rhos_tr(i,j,n) = max(rho_ice(i,j,n)-1e-100*floor*wg(i,j), 0.);
+                if (rho_k < floor*wg(i,j)) {
+                    rhos_tr(i,j,n) = 0.;
                 }
             }
         }
@@ -527,9 +536,10 @@ __global__ void _copy_rho_backwards(GridRef g, Field3DRef<double> ws, FieldRef<d
 
     for (int i=iidx+g.Nghost; i<g.NR+g.Nghost; i+=istride) {
         for (int j=jidx+g.Nghost; j<g.Nphi+g.Nghost; j+=jstride) { 
-            for (int k=kidx; k<ws.Nd; k+=kstride) { 
-                ws(i,j,k) = rhos(i,j,k) + floor*wg(i,j); 
-                rho_ice(i,j,k) = rhos_tr(i,j,k) + 1e-100*floor*wg(i,j); 
+            for (int n=kidx; n<rho_ice.Nd; n+=kstride) { 
+                if (n < ws.Nd)
+                    ws(i,j,n) = rhos(i,j,n) + floor*wg(i,j); 
+                rho_ice(i,j,n) = rhos_tr(i,j,n) + 1e-100*floor*wg(i,j); 
             }
         }
     }
@@ -547,9 +557,12 @@ void _combine_rho_tr(GridRef g, Field3DRef<double> rhos, Field3DRef<double> tr, 
 
     for (int i=iidx; i<g.NR+2*g.Nghost; i+=istride) {
         for (int j=jidx; j<g.Nphi+2*g.Nghost; j+=jstride) { 
-            for (int k=kidx; k<rhos.Nd; k+=kstride) { 
-                rho_tr(i,j,k) = rhos(i,j,k);
-                rho_tr(i,j,k+rhos.Nd) = tr(i,j,k);
+            // The dust, then the tracers
+            for (int k=kidx; k<rho_tr.Nd; k+=kstride) { 
+                if (k < rhos.Nd)
+                    rho_tr(i,j,k) = rhos(i,j,k);
+                else
+                    rho_tr(i,j,k) = tr(i,j,k-rhos.Nd);
             }
         }
     }
@@ -567,9 +580,11 @@ void _decombine_rho_tr(GridRef g, Field3DRef<double> rhos, Field3DRef<double> tr
 
     for (int i=iidx; i<g.NR+2*g.Nghost; i+=istride) {
         for (int j=jidx; j<g.Nphi+2*g.Nghost; j+=jstride) { 
-            for (int k=kidx; k<rhos.Nd; k+=kstride) { 
-                rhos(i,j,k) = rho_tr(i,j,k);
-                tr(i,j,k) = rho_tr(i,j,k+rhos.Nd);
+            for (int k=kidx; k<rho_tr.Nd; k+=kstride) { 
+                if (k < rhos.Nd)
+                    rhos(i,j,k) = rho_tr(i,j,k);
+                else
+                    tr(i,j,k-rhos.Nd) = rho_tr(i,j,k);
             }
         }
     }
@@ -582,9 +597,10 @@ double TimeIntegration::take_step_tracers_impl(Grid& g, Field3D<double>& y, Fiel
     CodeTiming::BlockTimer block =
         timer->StartNewTimer("TimeIntegation::take_step");
   
-    Field3D<double> ynew  = create_field3D<double>(g, 2*y.Nd) ;
-    Field3D<double> error = create_field3D<double>(g, 2*y.Nd) ;
-    Field3D<double> ywtr = create_field3D<double>(g, 2*y.Nd) ;
+    // The dust followed by the tracers (in turn, each with the size bins of y)
+    Field3D<double> ynew  = create_field3D<double>(g, y.Nd + tracers.Nd) ;
+    Field3D<double> error = create_field3D<double>(g, y.Nd + tracers.Nd) ;
+    Field3D<double> ywtr = create_field3D<double>(g, y.Nd + tracers.Nd) ;
 
     Field<double> yabs    = create_field<double>(g) ;
     Field<double> err_tot = create_field<double>(g) ;
@@ -666,7 +682,7 @@ double TimeIntegration::take_step_tracers_debug(Grid& g, Field3D<double>& y, Fie
 }
 
 template<bool debug, typename T>
-int TimeIntegration::integrate_tracers_impl(Grid& g, Field3D<T>& ws, Field<T>& wg, Molecule& mol, SizeGrid& sizes, double tmax,
+int TimeIntegration::integrate_tracers_impl(Grid& g, Field3D<T>& ws, Field<T>& wg, Molecules& mol, SizeGrid& sizes, double tmax,
                                                 double& dt_coag, double floor) const {
     double dt = dt_coag ;
     if (dt_coag < tmax && dt_coag > _SAFETY*tmax)
@@ -674,15 +690,21 @@ int TimeIntegration::integrate_tracers_impl(Grid& g, Field3D<T>& ws, Field<T>& w
 
     double t = 0 ;
 
+    if (mol.num_dust() != ws.Nd)
+        throw std::invalid_argument("integrate_tracers: the molecules must have the number of grain sizes of the dust") ;
+
+    // The ice of each species is a tracer
+    Field3D<double>& rho_ice = mol.ice.flat() ;
+
     Field3D<double> rhos = create_field3D<double>(g, ws.Nd);
-    Field3D<double> rhos_tr = create_field3D<double>(g, ws.Nd);
+    Field3D<double> rhos_tr = create_field3D<double>(g, rho_ice.Nd);
     Field<bool> active = create_field<bool>(g); 
     set_all(g, rhos, 0.);
 
     dim3 threads(16,8,8);
-    dim3 blocks((g.NR + 2*g.Nghost+15)/16,(g.Nphi + 2*g.Nghost+7)/8, (ws.Nd+7)/8) ;
+    dim3 blocks((g.NR + 2*g.Nghost+15)/16,(g.Nphi + 2*g.Nghost+7)/8, (rho_ice.Nd+7)/8) ;
 
-    _copy_rho_forwards<<<blocks,threads>>>(g, Field3DRef<T>(ws), FieldRef<T>(wg), rhos, rhos_tr, mol.ice, floor);
+    _copy_rho_forwards<<<blocks,threads>>>(g, Field3DRef<T>(ws), FieldRef<T>(wg), rhos, rhos_tr, rho_ice, floor);
     _check_active<<<blocks,threads>>>(g, FieldRef<T>(wg), rhos, active, floor);
     cudaDeviceSynchronize();
     
@@ -720,7 +742,7 @@ int TimeIntegration::integrate_tracers_impl(Grid& g, Field3D<T>& ws, Field<T>& w
                 std::cout << "i index = " << idxs[0] << ", j index = " << idxs[1] << "\n";
             }
         }
-        _copy_rho_backwards<<<blocks,threads>>>(g, Field3DRef<T>(ws), FieldRef<T>(wg), rhos, rhos_tr, mol.ice, floor);
+        _copy_rho_backwards<<<blocks,threads>>>(g, Field3DRef<T>(ws), FieldRef<T>(wg), rhos, rhos_tr, rho_ice, floor);
         return count ;
     }
     else {
@@ -754,13 +776,13 @@ __global__ void _check_active(GridRef g, FieldRef<T> wg, Field3DRef<double> rhos
 }
 
 template<typename T>
-int TimeIntegration::integrate_tracers(Grid& g, Field3D<T>& ws, Field<T>& wg, Molecule& mol, SizeGrid& sizes,
+int TimeIntegration::integrate_tracers(Grid& g, Field3D<T>& ws, Field<T>& wg, Molecules& mol, SizeGrid& sizes,
                                double tmax, double& dt_coag, double floor) const {
     return integrate_tracers_impl<false>(g, ws, wg, mol, sizes, tmax, dt_coag, floor);
 }
 
 template<typename T>
-int TimeIntegration::integrate_tracers_debug(Grid& g, Field3D<T>& ws, Field<T>& wg, Molecule& mol, SizeGrid& sizes, 
+int TimeIntegration::integrate_tracers_debug(Grid& g, Field3D<T>& ws, Field<T>& wg, Molecules& mol, SizeGrid& sizes, 
                                      double tmax, double& dt_coag, double floor) const {
     return integrate_tracers_impl<true>(g, ws, wg, mol, sizes, tmax, dt_coag, floor);
 }
@@ -783,11 +805,12 @@ template int TimeIntegration::integrate_debug<Prims>(Grid& g, Field3D<Prims>& ws
 template int TimeIntegration::integrate_debug<Prims1D>(Grid& g, Field3D<Prims1D>& ws, Field<Prims1D>& wg, double tmax, double& dt_coag, double floor) const;
 template int TimeIntegration::integrate_debug<double>(Grid& g, Field3D<double>& ws, Field<double>& wg, double tmax, double& dt_coag, double floor) const;
 
-template int TimeIntegration::integrate_tracers<Prims>(Grid& g, Field3D<Prims>& ws, Field<Prims>& wg, Molecule& mol, SizeGrid& sizes, double tmax, double& dt_coag, double floor) const;
-template int TimeIntegration::integrate_tracers<Prims1D>(Grid& g, Field3D<Prims1D>& ws, Field<Prims1D>& wg, Molecule& mol, SizeGrid& sizes, double tmax, double& dt_coag, double floor) const;
+template int TimeIntegration::integrate_tracers<Prims>(Grid& g, Field3D<Prims>& ws, Field<Prims>& wg, Molecules& mol, SizeGrid& sizes, double tmax, double& dt_coag, double floor) const;
+template int TimeIntegration::integrate_tracers<Prims1D>(Grid& g, Field3D<Prims1D>& ws, Field<Prims1D>& wg, Molecules& mol, SizeGrid& sizes, double tmax, double& dt_coag, double floor) const;
 
-template int TimeIntegration::integrate_tracers_debug<Prims>(Grid& g, Field3D<Prims>& ws, Field<Prims>& wg, Molecule& mol, SizeGrid& sizes, double tmax, double& dt_coag, double floor) const;
-template int TimeIntegration::integrate_tracers_debug<Prims1D>(Grid& g, Field3D<Prims1D>& ws, Field<Prims1D>& wg, Molecule& mol, SizeGrid& sizes, double tmax, double& dt_coag, double floor) const;
+template int TimeIntegration::integrate_tracers_debug<Prims>(Grid& g, Field3D<Prims>& ws, Field<Prims>& wg, Molecules& mol, SizeGrid& sizes, double tmax, double& dt_coag, double floor) const;
+template int TimeIntegration::integrate_tracers_debug<Prims1D>(Grid& g, Field3D<Prims1D>& ws, Field<Prims1D>& wg, Molecules& mol, SizeGrid& sizes, double tmax, double& dt_coag, double floor) const;
+template double TimeIntegration::take_step_tracers<Prims>(Grid& g, Field3D<double>& y, Field<Prims>& wg, double& dtguess, Field3D<double>& tracers, Field<bool>& active, double floor) const;
 
 template int TimeIntegration::integrate<Prims>(Grid& g, Field3D<Prims>& ws, Field<Prims>& wg, double tmax, double& dt_coag, double floor) const;
 template int TimeIntegration::integrate<Prims1D>(Grid& g, Field3D<Prims1D>& ws, Field<Prims1D>& wg, double tmax, double& dt_coag, double floor) const;

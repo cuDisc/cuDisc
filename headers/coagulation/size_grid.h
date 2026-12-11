@@ -176,9 +176,17 @@ public:
     // as any element type supported by density_view. Wg (Prims or Prims1D)
     // is passed on so subclasses have access to t_stop (needed for
     // compaction/porosity).
+    //
+    // With several ice species, Wd_ice holds the species one after another
+    // in each cell (each with the size bins of Wd), as Field4D::flat() does.
     template<typename Tg, typename Td, typename Ti>
     void update_sizes(const Field<Tg>& Wg, Field3D<Td>& Wd, Field3D<Ti>& Wd_ice) {
         _update_sizes(Wg, density_view(Wd), density_view(Wd_ice)) ;
+    }
+
+    template<typename Tg, typename Td, typename Ti>
+    void update_sizes(const Field<Tg>& Wg, Field3D<Td>& Wd, Field4D<Ti>& Wd_ice) {
+        _update_sizes(Wg, density_view(Wd), density_view(Wd_ice.flat())) ;
     }
 
 protected:

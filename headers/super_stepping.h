@@ -51,9 +51,11 @@ class SuperStepping {
             mup=bj(1)*w1, gam=0 ;
 
         method(u0, l0) ;
+        // The rate multiplied by mup must be M(u0) = l0 here (l is not yet
+        // computed), so pass l0 for both rate arguments.
         update_solution(Field3DConstRef<double>(u0),
                 Field3DConstRef<double>(u[0]), Field3DRef<double>(u[1]),
-                Field3DConstRef<double>(l0), Field3DConstRef<double>(l), 
+                Field3DConstRef<double>(l0), Field3DConstRef<double>(l0),
                 mu, nu, mup, gam, dt) ;
         // Apply the source terms
         double dt_j = bj(1)*w1*dt ;

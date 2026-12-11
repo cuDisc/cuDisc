@@ -388,12 +388,55 @@ __global__ void _compute_coagulation_rate(_CoagulationRateHelper<Kernel,Fragment
                 if (tot_rate == 0) 
                     continue ;
 
-                ATOMIC_ADD_BLOCK(&rate(iR, iZ, i), 
-                                -tot_rate * mi * (Kij.p_coag + Kij.p_frag)) ;
+                // Where the product of this pair lands back in bin i, i.e. a grain of
+                // bin i sweeps up or is eroded by a much smaller one, book only the mass
+                // that leaves bin i. Removing m_i and adding back m_i(1 - O(m_j/m_i))
+                // leaves only the round-off of the large terms once m_j/m_i < ~1e-16.
+                //   coagulation: the product's lower bin is i; the fraction coag_up of
+                //                m_i's share moves up to i+1.
+                //   erosion (j < i): the remnant stays in bin i (k_rem = i) or is split
+                //                between i-1 and i (k_rem = i-1); bin i loses
+                //                L = m_erode + m_rem*eps in the latter case.
+                int k_c = coag.cache.index(i,j).coag ;
+                bool coag_self = Kij.p_coag > 0 && k_c == i ;
+
+                int k_rem = coag.cache.index(i,j).remnant ;
+                double eps = coag.cache.Cijk(i,j).eps ;
+                // A remnant in the largest bin stays there, rather than leaving the grid
+                if (k_rem + 1 >= coag.size) eps = 1 ;
+                bool frag_self = Kij.p_frag > 0 && j < i && (k_rem == i || k_rem + 1 == i) ;
+
+                double m_rem = coag.cache.Cijk(i,j).remnant ;
+                double m_ero = coag.cache.Cijk(i,j).erode ;
+                // Remnant mass put in bin i, and the mass bin i loses, per erosion event
+                double s_i = (k_rem == i) ? m_rem : m_rem * (1 - eps) ;
+                double L_i = (k_rem == i) ? m_ero : m_ero + m_rem * eps ;
+
+                double f_coag = coag_self ? Kij.p_coag * coag.cache.Cijk(i,j).coag_up : Kij.p_coag ;
+
+                if (frag_self)
+                    ATOMIC_ADD_BLOCK(&rate(iR, iZ, i), 
+                                    -tot_rate * (mi * f_coag + Kij.p_frag * L_i)) ;
+                else if (coag_self)
+                    ATOMIC_ADD_BLOCK(&rate(iR, iZ, i), 
+                                    -tot_rate * mi * (f_coag + Kij.p_frag)) ;
+                else
+                    ATOMIC_ADD_BLOCK(&rate(iR, iZ, i), 
+                                    -tot_rate * mi * (Kij.p_coag + Kij.p_frag)) ;
 
                 for (int t=1; t < num_tracers+1; t++) {
-                    double tracer_rate = Kij.K * nj * 
-                        dust_density(iR, iZ, i + t*coag.size) * (Kij.p_coag + Kij.p_frag) ;
+                    double tr_i = dust_density(iR, iZ, i + t*coag.size) ;
+                    double tracer_rate ;
+                    if (frag_self) {
+                        // Tracer per grain: A = tr_i/n_i, B = tr_j/n_j. The remnant carries
+                        // the pair's mean composition, so bin i's net tracer change from
+                        // erosion is -frag_rate*(A*(L_i + m_j) - B*s_i)/(m_i + m_j).
+                        double tr_j = dust_density(iR, iZ, j + t*coag.size) ;
+                        tracer_rate = Kij.K * nj * tr_i * f_coag
+                            + tot_rate * Kij.p_frag * ((tr_i/ni) * (L_i + mj) - (tr_j/nj) * s_i) / (mi + mj) ;
+                    }
+                    else
+                        tracer_rate = Kij.K * nj * tr_i * (f_coag + Kij.p_frag) ;
                     ATOMIC_ADD_BLOCK(&rate(iR, iZ, i + t*coag.size), -tracer_rate) ;
                 }
 
@@ -402,22 +445,24 @@ __global__ void _compute_coagulation_rate(_CoagulationRateHelper<Kernel,Fragment
                 if (Kij.p_coag > 0) {
                     double coag_rate = tot_rate * mi * Kij.p_coag ;
                 
-                    int k = coag.cache.index(i,j).coag ;
+                    int k = k_c ;
                     double f = coag.cache.Cijk(i,j).coag ;
+                    // The share left in bin i is already netted out of the loss above
+                    double f_up = coag_self ? coag.cache.Cijk(i,j).coag_up : 1 - f ;
                 
-                    if (k < coag.size)
+                    if (k < coag.size && !coag_self)
                         ATOMIC_ADD_BLOCK(&rate(iR,iZ,k), f * coag_rate) ;
                     if (k + 1 < coag.size) 
-                        ATOMIC_ADD_BLOCK(&rate(iR,iZ,k+1), (1 - f) * coag_rate) ;
+                        ATOMIC_ADD_BLOCK(&rate(iR,iZ,k+1), f_up * coag_rate) ;
 
                     for (int t=1; t < num_tracers+1; t++) {
                         double tracer_rate = Kij.K * nj *
                             dust_density(iR, iZ, i + t*coag.size) * Kij.p_coag ;
 
-                        if (k < coag.size)
+                        if (k < coag.size && !coag_self)
                             ATOMIC_ADD_BLOCK(&rate(iR, iZ, k + t*coag.size), f * tracer_rate) ;
                         if (k + 1 < coag.size) 
-                            ATOMIC_ADD_BLOCK(&rate(iR, iZ, k + 1 + t*coag.size), (1-f) * tracer_rate) ;
+                            ATOMIC_ADD_BLOCK(&rate(iR, iZ, k + 1 + t*coag.size), f_up * tracer_rate) ;
                     }
                 }
 
@@ -427,26 +472,24 @@ __global__ void _compute_coagulation_rate(_CoagulationRateHelper<Kernel,Fragment
                     if (i == j) frag_rate /= 2 ;
 
                     int k     = coag.cache.index(i,j).frag;
-                    int k_rem = coag.cache.index(i,j).remnant;
-                    double m_rem = coag.cache.Cijk(i,j).remnant ;
-                    double eps = coag.cache.Cijk(i,j).eps;
 
-                    // A remnant in the largest bin stays there, rather than leaving the grid
-                    if (k_rem + 1 >= coag.size) eps = 1 ;
-
-                    ATOMIC_ADD_BLOCK(&tmp[k],              frag_rate * ((mi - m_rem) + mj )) ;
-                    ATOMIC_ADD_BLOCK(&rate(iR,iZ,k_rem),   frag_rate * (          m_rem) * eps) ;
-                    if (k_rem + 1 < coag.size)
+                    // Fragments: the eroded mass plus the projectile
+                    ATOMIC_ADD_BLOCK(&tmp[k],              frag_rate * (m_ero + mj)) ;
+                    // Remnant: the share in bin i is already netted out of the loss above
+                    if (!(frag_self && k_rem == i))
+                        ATOMIC_ADD_BLOCK(&rate(iR,iZ,k_rem),   frag_rate * (          m_rem) * eps) ;
+                    if (k_rem + 1 < coag.size && !frag_self)
                         ATOMIC_ADD_BLOCK(&rate(iR,iZ,k_rem+1), frag_rate * (          m_rem) * (1-eps)) ;
 
                     // double rho_tot = dust_density(iR, iZ, i) + dust_density(iR, iZ, j) ;
                     for (int t=1; t < num_tracers+1; t++) {
                         double tracer_rate = frag_rate * (dust_density(iR, iZ, i + t*coag.size)/ni + dust_density(iR, iZ, j + t*coag.size)/nj)/(mi+mj) ;
                         
-                        ATOMIC_ADD_BLOCK(&rate(iR,iZ,k_rem + t*coag.size),     tracer_rate * (          m_rem) * eps) ;
-                        if (k_rem + 1 < coag.size)
+                        if (!(frag_self && k_rem == i))
+                            ATOMIC_ADD_BLOCK(&rate(iR,iZ,k_rem + t*coag.size),     tracer_rate * (          m_rem) * eps) ;
+                        if (k_rem + 1 < coag.size && !frag_self)
                             ATOMIC_ADD_BLOCK(&rate(iR,iZ,k_rem + 1 + t*coag.size), tracer_rate * (          m_rem) * (1-eps)) ;
-                        ATOMIC_ADD_BLOCK(&tmp[k + t*coag.size],                tracer_rate * ((mi - m_rem)+ mj)) ;
+                        ATOMIC_ADD_BLOCK(&tmp[k + t*coag.size],                tracer_rate * (m_ero + mj)) ;
                     }
                 }
             }

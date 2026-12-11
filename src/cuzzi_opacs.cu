@@ -385,32 +385,52 @@ void CuzziOpacs<CompMix>::calc_opacs(SizeGrid& sizes, double por) {
 //  The Garnett EMT only needs  vfsig = sum_l vf_l*sig_l  and  vfgam = sum_l vf_l*gam_l, because
 //      sum_l sum_m vf_l vf_m (sig_l sig_m + 9 gam_l gam_m) = vfsig^2 + 9 vfgam^2 .
 //  sig_l and gam_l depend only on wavelength, and vf_l depends on the cell / grain only through
-//  the ice mass fraction f:
+//  the ice mass fractions f_b of the ice components b (f = sum_b f_b):
 //      vf_l    = (1-por) * rho_av * (1-f) * mf_l / dens_l      (l < n_comp-1)
-//      vf_last = (1-por) * f / dens_last
-//  so the sums split into a few wavelength-only coefficients (computed once per thread) plus a
-//  couple of multiply-adds per grain size, instead of an O(n_comp^2) loop per grain size.
+//      vf_b    = (1-por) * rho_av * f_b / dens_b
+//  where the ice is either the last component of the mix (a single b) or one component per
+//  ice species. So the sums split into a few wavelength-only coefficients (computed once per
+//  thread) plus a few multiply-adds per grain size, instead of an O(n_comp^2) loop per grain size.
 // ---------------------------------------------------------------------------
 
+/* Effective medium mixing.
+ *
+ * The grain is a mixture of the fixed components of the mix (A, all but the
+ * last component, with mass fractions mf), and the ice (B). The ice is either
+ * the last component of the mix (all ice species mixed as one), or one
+ * component per ice species (see CuzziOpacs::set_ice_components).
+ */
 struct _EMTCoeffs {
     double S_A, G_A;   // sum_{l<last} mf_l * sig_l / dens_l   (and the same for gam)
-    double S_B, G_B;   // sig_last / dens_last                 (and the same for gam)
-    double C_A, C_B;   // sum_{l<last} mf_l / dens_l ,  1 / dens_last
+    double C_A;        // sum_{l<last} mf_l / dens_l
+    int n_B;           // Number of ice components
+    double S_B[MAX_ICE_SPECIES], G_B[MAX_ICE_SPECIES];   // sig_b / dens_b   (and the same for gam)
+    double C_B[MAX_ICE_SPECIES];                         // 1 / dens_b
 };
 
-template<typename CompRef>
-__device__ inline _EMTCoeffs _emt_coeffs(CompRef& comps, int n_comp, int k) {
+// The EMT factors sig and gam of a refractive index
+__device__ inline void _emt_sig_gam(RefIndx r, double& sig, double& gam) {
+    double nr = r.n;
+    double ni = r.k;
+    double nr2 = nr*nr, ni2 = ni*ni;
+    double d = nr2 - ni2 + 2.;
+    double inv_den = 1. / (d*d + 4.*nr2*ni2);
+    sig = ((nr2 - ni2 - 1.)*d + 4.*nr2*ni2) * inv_den;
+    gam = 2.*nr*ni * inv_den;
+}
 
-    _EMTCoeffs c = {0., 0., 0., 0., 0., 0.};
+template<typename CompRef>
+__device__ inline _EMTCoeffs _emt_coeffs(CompRef& comps, int n_comp, const IceOptComps& ices, int k) {
+
+    _EMTCoeffs c ;
+    c.S_A = c.G_A = c.C_A = 0. ;
 
     for (int l = 0; l < n_comp; l++) {
-        double nr = comps[l].opt[k].n;
-        double ni = comps[l].opt[k].k;
-        double nr2 = nr*nr, ni2 = ni*ni;
-        double d = nr2 - ni2 + 2.;
-        double inv_den = 1. / (d*d + 4.*nr2*ni2);
-        double sig = ((nr2 - ni2 - 1.)*d + 4.*nr2*ni2) * inv_den;
-        double gam = 2.*nr*ni * inv_den;
+        // With per-species ices, the last component is replaced by them
+        if (l == n_comp - 1 && ices.n > 0) break ;
+
+        double sig, gam ;
+        _emt_sig_gam(comps[l].opt[k], sig, gam) ;
         double w = 1. / comps[l].dens;
 
         if (l < n_comp - 1) {
@@ -420,23 +440,57 @@ __device__ inline _EMTCoeffs _emt_coeffs(CompRef& comps, int n_comp, int k) {
             c.C_A += w;
         }
         else {
-            c.S_B = w*sig;
-            c.G_B = w*gam;
-            c.C_B = w;
+            c.n_B = 1 ;
+            c.S_B[0] = w*sig;
+            c.G_B[0] = w*gam;
+            c.C_B[0] = w;
+        }
+    }
+
+    if (ices.n > 0) {
+        c.n_B = ices.n ;
+        for (int b = 0; b < ices.n; b++) {
+            double sig, gam ;
+            _emt_sig_gam(ices.c[b].opt[k], sig, gam) ;
+            double w = 1. / ices.c[b].dens;
+            c.S_B[b] = w*sig;
+            c.G_B[b] = w*gam;
+            c.C_B[b] = w;
         }
     }
     return c;
 }
 
-// Q_abs and Q_sca*(1-g) (both unclamped) for a grain with ice mass fraction f and size parameter x.
-__device__ inline void _grain_Q(const _EMTCoeffs& c, double f, double por, double x, double& Q_a, double& Q_s) {
+// Ice mass fractions f[b] of the ice components in grains of size n with
+// total (dust + ice) density rho_n; mol.ice holds the ice of grid cell (i,j)
+__device__ inline void _ice_fractions(const _EMTCoeffs& c, const MoleculesRef& mol, int i, int j, int n, double rho_n, double* f) {
+    if (c.n_B == mol.Ns)
+        for (int b = 0; b < c.n_B; b++)
+            f[b] = mol.ice(i,j,b,n)/rho_n ;
+    else  // All the ice as one component
+        f[0] = mol.ice_total(i,j,n)/rho_n ;
+}
 
-    double rho_av = 1. / ((1.-f)*c.C_A + f*c.C_B);
-    double wA = (1.-por) * rho_av * (1.-f);
-    double wB = (1.-por) * rho_av * f;              
+// Q_abs and Q_sca*(1-g) (both unclamped) for a grain with ice mass fractions f[b] and size parameter x.
+__device__ inline void _grain_Q(const _EMTCoeffs& c, const double* f, double por, double x, double& Q_a, double& Q_s) {
 
-    double vfsig = wA*c.S_A + wB*c.S_B;
-    double vfgam = wA*c.G_A + wB*c.G_B;
+    double f_tot = 0, C_f = 0 ;
+    for (int b = 0; b < c.n_B; b++) {
+        f_tot += f[b] ;
+        C_f += f[b]*c.C_B[b] ;
+    }
+
+    double rho_av = 1. / ((1.-f_tot)*c.C_A + C_f);
+    double wA = (1.-por) * rho_av * (1.-f_tot);
+
+    double vfsig = wA*c.S_A;
+    double vfgam = wA*c.G_A;
+    for (int b = 0; b < c.n_B; b++) {
+        double wB = (1.-por) * rho_av * f[b];
+        vfsig += wB*c.S_B[b];
+        vfgam += wB*c.G_B[b];
+    }
+
     double vf2sig2gam2 = vfsig*vfsig + 9.*vfgam*vfgam;
 
     // 1 - 2 vfsig + vf2sig2gam2, written in a form that cannot cancel
@@ -472,7 +526,7 @@ __device__ inline void _grain_Q(const _EMTCoeffs& c, double f, double por, doubl
 
 template<typename CompRef>
 __global__ void _calc_rho_kappa_vol(GridRef g, Field3DConstRef<Prims> qd, FieldConstRef<Prims> wg, SizeGridRef sizes, double por,
-                                CompRef comps, int n_comp, double* lam, int n_lam, Field3DRef<double> rhokabs, Field3DRef<double> rhoksca, MoleculeRef mol) {
+                                CompRef comps, int n_comp, IceOptComps ices, double* lam, int n_lam, Field3DRef<double> rhokabs, Field3DRef<double> rhoksca, MoleculesRef mol) {
 
     int k = threadIdx.x + blockIdx.x*blockDim.x ;
     int j = threadIdx.y + blockIdx.y*blockDim.y ;
@@ -480,7 +534,7 @@ __global__ void _calc_rho_kappa_vol(GridRef g, Field3DConstRef<Prims> qd, FieldC
 
     if (k < n_lam && j < g.Nphi + 2*g.Nghost && i < g.NR+2*g.Nghost) {
 
-        const _EMTCoeffs c = _emt_coeffs(comps, n_comp, k);
+        const _EMTCoeffs c = _emt_coeffs(comps, n_comp, ices, k);
         const double x_fac = 2.*M_PI/(lam[k]/1.e4);
 
         double rhok_dust_abs = 0;
@@ -490,12 +544,15 @@ __global__ void _calc_rho_kappa_vol(GridRef g, Field3DConstRef<Prims> qd, FieldC
 
         for (int n = 0; n < qd.Nd; n++) {
 
-            double ice = mol.ice(i,j,n);
+            double ice = mol.ice_total(i,j,n);
             double rho_n = qd(i,j,n).rho + ice;
             Grain gp = sizes.grain_props(i,j,n);
 
+            double f[MAX_ICE_SPECIES] ;
+            _ice_fractions(c, mol, i, j, n, rho_n, f) ;
+
             double Q_a, Q_s;
-            _grain_Q(c, ice/rho_n, por, x_fac*gp.a, Q_a, Q_s);
+            _grain_Q(c, f, por, x_fac*gp.a, Q_a, Q_s);
             Q_a = max(min(1., Q_a), 0.);
             Q_s = max(min(Q_s, 1.), 0.);
 
@@ -517,7 +574,7 @@ __global__ void _calc_rho_kappa_vol(GridRef g, Field3DConstRef<Prims> qd, FieldC
 
 template<typename CompRef>
 __global__ void _calc_rho_kappa_vol(GridRef g, GridRef g_in, Field3DConstRef<double> rho_d, FieldConstRef<Prims> wg, SizeGridRef sizes, double por, double* k_abs, double* k_sca,
-                                CompRef comps, int n_comp, double* lam, int n_lam, Field3DRef<double> rhokabs, Field3DRef<double> rhoksca, MoleculeRef mol) {
+                                CompRef comps, int n_comp, IceOptComps ices, double* lam, int n_lam, Field3DRef<double> rhokabs, Field3DRef<double> rhoksca, MoleculesRef mol) {
 
     int k = threadIdx.x + blockIdx.x*blockDim.x ;
     int j = threadIdx.y + blockIdx.y*blockDim.y ;
@@ -532,7 +589,7 @@ __global__ void _calc_rho_kappa_vol(GridRef g, GridRef g_in, Field3DConstRef<dou
 
         if (i > g_in.NR+g_in.Nghost-1) {
 
-            const _EMTCoeffs c = _emt_coeffs(comps, n_comp, k);
+            const _EMTCoeffs c = _emt_coeffs(comps, n_comp, ices, k);
             const double x_fac = 2.*M_PI/(lam[k]/1.e4);
             const int ii = i - g_in.NR;
 
@@ -541,8 +598,11 @@ __global__ void _calc_rho_kappa_vol(GridRef g, GridRef g_in, Field3DConstRef<dou
                 double rho_n = rho_d(i,j,n);
                 Grain gp = sizes.grain_props(ii,j,n);
 
+                double f[MAX_ICE_SPECIES] ;
+                _ice_fractions(c, mol, ii, j, n, rho_n, f) ;
+
                 double Q_a, Q_s;
-                _grain_Q(c, mol.ice(ii,j,n)/rho_n, por, x_fac*gp.a, Q_a, Q_s);
+                _grain_Q(c, f, por, x_fac*gp.a, Q_a, Q_s);
                 Q_a = max(min(1., Q_a), 0.);
                 Q_s = max(min(Q_s, 1.), 0.);
 
@@ -579,7 +639,7 @@ __global__ void _calc_rho_kappa_vol(GridRef g, GridRef g_in, Field3DConstRef<dou
     }
 }
 
-__global__ void _calc_rho_tot_vol(GridRef g, Field3DConstRef<Prims> wd, FieldConstRef<Prims> wg, MoleculeRef mol, FieldRef<double> rho_tot) {
+__global__ void _calc_rho_tot_vol(GridRef g, Field3DConstRef<Prims> wd, FieldConstRef<Prims> wg, MoleculesRef mol, FieldRef<double> rho_tot) {
 
     int j = threadIdx.y + blockIdx.y*blockDim.y ;
     int i = threadIdx.z + blockIdx.z*blockDim.z ;
@@ -588,15 +648,15 @@ __global__ void _calc_rho_tot_vol(GridRef g, Field3DConstRef<Prims> wd, FieldCon
 
         double rho_tot_temp = 0.;
         for (int k=0; k<wd.Nd; k++) {
-            rho_tot_temp += wd(i,j,k).rho + mol.ice(i,j,k);
+            rho_tot_temp += wd(i,j,k).rho + mol.ice_total(i,j,k);
         }    
-        rho_tot(i,j) = wg(i,j).rho + rho_tot_temp + mol.vap(i,j);
+        rho_tot(i,j) = wg(i,j).rho + rho_tot_temp + mol.vap_total(i,j);
 
     }
 } 
 
 void calculate_total_rhokappa(Grid& g, SizeGrid& sizes, Field3D<Prims>& qd, Field<Prims>& wg, Field<double>& rho_tot, CuzziOpacs<DSHARPwCOComp>& opacs,
-                                    Field3D<double>& rhokappa_abs, Field3D<double>& rhokappa_sca, Molecule& mol) {
+                                    Field3D<double>& rhokappa_abs, Field3D<double>& rhokappa_sca, Molecules& mol) {
 
     int nk = 1 ;
     while (nk < opacs.n_lam && nk < 32)
@@ -611,7 +671,7 @@ void calculate_total_rhokappa(Grid& g, SizeGrid& sizes, Field3D<Prims>& qd, Fiel
     dim3 threads2D(1,32,32);
     dim3 blocks2D(1,(g.Nphi+ 2*g.Nghost +31)/32, (g.NR+2*g.Nghost+31)/32);
     
-    _calc_rho_kappa_vol<<<blocks,threads>>>(g, qd, wg, sizes, opacs.por, DSHARPwCOCompRef(opacs.comp), opacs.comp.n_comp, opacs.lam(), opacs.n_lam, rhokappa_abs, rhokappa_sca, mol);
+    _calc_rho_kappa_vol<<<blocks,threads>>>(g, qd, wg, sizes, opacs.por, DSHARPwCOCompRef(opacs.comp), opacs.comp.n_comp, opacs.ice_components(mol), opacs.lam(), opacs.n_lam, rhokappa_abs, rhokappa_sca, mol);
     check_CUDA_errors("_calc_rho_kappa_vol") ;
 
     _calc_rho_tot_vol<<<blocks2D,threads2D>>>(g, qd, wg, mol, rho_tot);
@@ -619,7 +679,7 @@ void calculate_total_rhokappa(Grid& g, SizeGrid& sizes, Field3D<Prims>& qd, Fiel
 }
 
 void calculate_total_rhokappa(Grid& g, SizeGrid& sizes, Field3D<Prims>& qd, Field<Prims>& wg, Field<double>& rho_tot, CuzziOpacs<DSHARPComp>& opacs,
-                                    Field3D<double>& rhokappa_abs, Field3D<double>& rhokappa_sca, Molecule& mol) {
+                                    Field3D<double>& rhokappa_abs, Field3D<double>& rhokappa_sca, Molecules& mol) {
 
     int nk = 1 ;
     while (nk < opacs.n_lam && nk < 32)
@@ -634,7 +694,7 @@ void calculate_total_rhokappa(Grid& g, SizeGrid& sizes, Field3D<Prims>& qd, Fiel
     dim3 threads2D(1,32,32);
     dim3 blocks2D(1,(g.Nphi+ 2*g.Nghost +31)/32, (g.NR+2*g.Nghost+31)/32);
     
-    _calc_rho_kappa_vol<<<blocks,threads>>>(g, qd, wg, sizes, opacs.por, DSHARPCompRef(opacs.comp), opacs.comp.n_comp, opacs.lam(), opacs.n_lam, rhokappa_abs, rhokappa_sca, mol);
+    _calc_rho_kappa_vol<<<blocks,threads>>>(g, qd, wg, sizes, opacs.por, DSHARPCompRef(opacs.comp), opacs.comp.n_comp, opacs.ice_components(mol), opacs.lam(), opacs.n_lam, rhokappa_abs, rhokappa_sca, mol);
     check_CUDA_errors("_calc_rho_kappa_vol") ;
 
     _calc_rho_tot_vol<<<blocks2D,threads2D>>>(g, qd, wg, mol, rho_tot);
@@ -642,7 +702,7 @@ void calculate_total_rhokappa(Grid& g, SizeGrid& sizes, Field3D<Prims>& qd, Fiel
 }
 
 void calculate_total_rhokappa(Grid& g, Grid& g_in, SizeGrid& sizes, Field3D<double>& rho_d, Field<Prims>& wg, Field<double>& rho_tot, CuzziOpacs<DSHARPwCOComp>& opacs,
-                                    Field3D<double>& rhokappa_abs, Field3D<double>& rhokappa_sca, Molecule& mol) {
+                                    Field3D<double>& rhokappa_abs, Field3D<double>& rhokappa_sca, Molecules& mol) {
 
     int nk = 1 ;
     while (nk < opacs.n_lam && nk < 32)
@@ -654,13 +714,13 @@ void calculate_total_rhokappa(Grid& g, Grid& g_in, SizeGrid& sizes, Field3D<doub
                 (g.Nphi +  2*g.Nghost + nj-1)/nj, 
                  g.NR +  2*g.Nghost) ;
 
-    _calc_rho_kappa_vol<<<blocks,threads>>>(g, g_in, rho_d, wg, sizes, opacs.por, opacs.k_abs(), opacs.k_sca(), DSHARPwCOCompRef(opacs.comp), opacs.comp.n_comp, opacs.lam(), opacs.n_lam, rhokappa_abs, rhokappa_sca, mol);
+    _calc_rho_kappa_vol<<<blocks,threads>>>(g, g_in, rho_d, wg, sizes, opacs.por, opacs.k_abs(), opacs.k_sca(), DSHARPwCOCompRef(opacs.comp), opacs.comp.n_comp, opacs.ice_components(mol), opacs.lam(), opacs.n_lam, rhokappa_abs, rhokappa_sca, mol);
     check_CUDA_errors("_calc_rho_kappa_vol") ;
 
 }
 
 void calculate_total_rhokappa(Grid& g, Grid& g_in, SizeGrid& sizes, Field3D<double>& rho_d, Field<Prims>& wg, Field<double>& rho_tot, CuzziOpacs<DSHARPComp>& opacs,
-                                    Field3D<double>& rhokappa_abs, Field3D<double>& rhokappa_sca, Molecule& mol) {
+                                    Field3D<double>& rhokappa_abs, Field3D<double>& rhokappa_sca, Molecules& mol) {
 
     int nk = 1 ;
     while (nk < opacs.n_lam && nk < 32)
@@ -672,7 +732,7 @@ void calculate_total_rhokappa(Grid& g, Grid& g_in, SizeGrid& sizes, Field3D<doub
                 (g.Nphi +  2*g.Nghost + nj-1)/nj, 
                  g.NR +  2*g.Nghost) ;
 
-    _calc_rho_kappa_vol<<<blocks,threads>>>(g, g_in, rho_d, wg, sizes, opacs.por, opacs.k_abs(), opacs.k_sca(), DSHARPCompRef(opacs.comp), opacs.comp.n_comp, opacs.lam(), opacs.n_lam, rhokappa_abs, rhokappa_sca, mol);
+    _calc_rho_kappa_vol<<<blocks,threads>>>(g, g_in, rho_d, wg, sizes, opacs.por, opacs.k_abs(), opacs.k_sca(), DSHARPCompRef(opacs.comp), opacs.comp.n_comp, opacs.ice_components(mol), opacs.lam(), opacs.n_lam, rhokappa_abs, rhokappa_sca, mol);
     check_CUDA_errors("_calc_rho_kappa_vol") ;
 
 }
@@ -898,8 +958,8 @@ template class CuzziOpacs<DSHARPComp>;
 template class CuzziOpacs<DSHARPwCOComp>;
 
 // template void calculate_total_rhokappa<CuzziComp>(Grid& g, SizeGrid& sizes, Field3D<Prims>& qd, Field<Prims>& wg, Field<double>& rho_tot, CuzziOpacs<CuzziComp>& opacs,
-//                                     Field3D<double>& rhokappa_abs, Field3D<double>& rhokappa_sca, Molecule& mol) ;
+//                                     Field3D<double>& rhokappa_abs, Field3D<double>& rhokappa_sca, Molecules& mol) ;
 // template void calculate_total_rhokappa<DSHARPComp>(Grid& g, SizeGrid& sizes, Field3D<Prims>& qd, Field<Prims>& wg, Field<double>& rho_tot, CuzziOpacs<DSHARPComp>& opacs,
-//                                     Field3D<double>& rhokappa_abs, Field3D<double>& rhokappa_sca, Molecule& mol) ;
+//                                     Field3D<double>& rhokappa_abs, Field3D<double>& rhokappa_sca, Molecules& mol) ;
 // template void calculate_total_rhokappa(Grid& g, SizeGrid& sizes, Field3D<Prims>& qd, Field<Prims>& wg, Field<double>& rho_tot, CuzziOpacs<DSHARPwCOComp>& opacs,
-//                                     Field3D<double>& rhokappa_abs, Field3D<double>& rhokappa_sca, Molecule& mol) ;
+//                                     Field3D<double>& rhokappa_abs, Field3D<double>& rhokappa_sca, Molecules& mol) ;

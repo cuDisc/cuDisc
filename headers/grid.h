@@ -332,6 +332,15 @@ Field3D<T> create_field3D(const Grid& g, int n, Staggering s=Staggering::none) {
     return Field3D<T>(NR, Nphi, n) ;
 }
 
+/* create_field4D
+ *
+ *  Create a Field4D object (ns species of n entries per cell) for a given grid
+ */
+template<class T>
+Field4D<T> create_field4D(const Grid& g, int ns, int n) {
+    return Field4D<T>(g.NR + 2*g.Nghost, g.Nphi + 2*g.Nghost, ns, n) ;
+}
+
 class OrthGrid {
 
     public:

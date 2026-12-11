@@ -12,7 +12,7 @@
 #include <fstream>
 
 class SourcesBase ; 
-class Molecule ;
+class Molecules ;
 class SizeGrid ;
 
 struct Quants {
@@ -97,13 +97,11 @@ class DustDynamics {
         void enforce_floor_for_inactive(Grid& g, Field3D<Prims>& w_dust, const Field<Prims>& w_gas) const;
 
         void operator() (Grid& g, Field3D<Prims>& w_dust, const Field<Prims>& w_gas, double dt) ;
-        void operator() (Grid& g, Field3D<Prims>& w_dust, const Field<Prims>& w_gas, double dt, Molecule& mol) ;
-        void operator() (Grid& g, Field3D<Prims>& w_dust, const Field<Prims>& w_gas, double dt, Molecule& mol, SizeGrid& sizes) ;
+        void operator() (Grid& g, Field3D<Prims>& w_dust, const Field<Prims>& w_gas, double dt, Molecules& mol, SizeGrid& sizes) ;
 
         double get_CFL_limit(const Grid& g, const Field3D<Prims>& w, const Field<Prims>& w_gas) ;
-        double get_CFL_limit(const Grid& g, const Field3D<Prims>& w, const Field<Prims>& w_gas, Molecule& mol) ;
+        double get_CFL_limit(const Grid& g, const Field3D<Prims>& w, const Field<Prims>& w_gas, Molecules& mol) ;
         double get_CFL_limit_debug(const Grid& g, const Field3D<Prims>& w, const Field<Prims>& w_gas);
-        // double get_CFL_limit_debug(const Grid& g, const Field3D<Quants>& q, const Field3D<double>& D) ;
 
         void write_active(const Grid& g, std::filesystem::path dir) {
             std::ofstream f(dir / ("active_restart.dat"), std::ios::binary);
@@ -114,7 +112,8 @@ class DustDynamics {
             for (int i=0; i<g.NR+2*g.Nghost; i++) {
                 for (int j=0; j<g.Nphi+2*g.Nghost; j++) {
                     if (has_vap) {
-                        f.write((char*) &(*_active_vap)(i,j,0), sizeof(int));
+                        for (int s=0; s<(*_active_vap).Nd; s++)
+                            f.write((char*) &(*_active_vap)(i,j,s), sizeof(int));
                     }
                     for (int k=0; k<(*_active).Nd; k++) {
                         f.write((char*) &(*_active)(i,j,k), sizeof(int));
@@ -133,21 +132,28 @@ class DustDynamics {
                                                           _D.Nd);
             }
 
-            std::ifstream f(dir / ("active_restart.dat"), std::ios::binary);
+            std::filesystem::path file = dir / ("active_restart.dat") ;
+            std::ifstream f(file, std::ios::binary);
 
             bool has_vap = false;
             f.read((char*) &has_vap, sizeof(bool));
 
-            if (has_vap && !_active_vap) {
-                _active_vap = std::make_unique<Field3D<int>>(g.NR+2*g.Nghost,
-                                                             g.Nphi+2*g.Nghost,
-                                                             1);
+            // The number of vapour species follows from the file size
+            int n_vap = 0 ;
+            if (has_vap) {
+                std::size_t n_cell = (std::size_t)(g.NR+2*g.Nghost) * (g.Nphi+2*g.Nghost) ;
+                n_vap = (int)((std::filesystem::file_size(file) - sizeof(bool)) / (sizeof(int)*n_cell)) - (*_active).Nd ;
+
+                if (!_active_vap || (*_active_vap).Nd != n_vap)
+                    _active_vap = std::make_unique<Field3D<int>>(g.NR+2*g.Nghost,
+                                                                 g.Nphi+2*g.Nghost,
+                                                                 n_vap);
             }
 
             for (int i=0; i<g.NR+2*g.Nghost; i++) {
                 for (int j=0; j<g.Nphi+2*g.Nghost; j++) {
-                    if (has_vap) {
-                        f.read((char*) &(*_active_vap)(i,j,0), sizeof(int));
+                    for (int s=0; s<n_vap; s++) {
+                        f.read((char*) &(*_active_vap)(i,j,s), sizeof(int));
                     }
                     for (int k=0; k<(*_active).Nd; k++) {
                         f.read((char*) &(*_active)(i,j,k), sizeof(int));
@@ -158,25 +164,37 @@ class DustDynamics {
         }
 
     private:
-        // Donor-cell stage: sets boundaries on w, computes conserved quantities q,
-        // computes donor-cell fluxes, applies boundary/inactive flux masking.
-        void donor_cell_update(
-            Grid& g, Field3D<Prims>& w, const Field<Prims>& w_gas,
-            Field3D<Quants>& q, Field3D<Quants>& fluxR, Field3D<Quants>& fluxZ,
-            Field3D<int>& active, dim3 blocks, dim3 threads) ;
-    
-        // Van Leer stage: sets boundaries on w, computes Van Leer fluxes,
-        // applies boundary/inactive flux masking. Does NOT call _update_quants.
-        void van_leer_update(
-            Grid& g, Field3D<Prims>& w, const Field<Prims>& w_gas,
-            Field3D<Quants>& fluxR, Field3D<Quants>& fluxZ,
-            Field3D<int>& active, dim3 blocks, dim3 threads) ;
+        // Fill the ghost cells of w and compute the donor-cell (van_leer=false)
+        // or Van Leer fluxes, masked at the boundaries and inactive cells.
+        //
+        // D and active are indexed by entry k % D.Nd and k % active.Nd, so one
+        // call covers every species of a tracer: the ice (Field4D::flat(), with
+        // the dust's D and active) or the vapours (with a 1-wide view of D).
+        void compute_fluxes(
+            Grid& g, Field3DRef<Prims> w, const Field<Prims>& w_gas,
+            Field3DRef<Quants> fluxR, Field3DRef<Quants> fluxZ,
+            Field3DConstRef<double> D, Field3DConstRef<int> active, bool van_leer) ;
 
         // Quants and source update
-        template<bool apply_sources=true>
         void update_quants_and_sources(Grid& g, Field3D<Prims>& w, Field3D<Quants>& q_mids, Field3D<Quants>& q, const Field<Prims>& w_gas,
             double dt, Field3D<Quants>& fluxR, Field3D<Quants>& fluxZ,
-            Field3D<int>& active, dim3 blocks, dim3 threads) ;
+            Field3D<int>& active) ;
+
+        // Quants update without sources (for tracers that move with the gas)
+        void update_quants(Grid& g, Field3DRef<Prims> w, Field3DRef<Quants> q_mids, Field3DRef<Quants> q, const Field<Prims>& w_gas,
+            double dt, Field3DRef<Quants> fluxR, Field3DRef<Quants> fluxZ) ;
+
+        // Creates and initialises _active if needed (or always, if reinit)
+        Field3D<int>& ensure_active(const Grid& g, const Field3D<Prims>& w_dust,
+                                    const Field<Prims>& w_gas, bool reinit=false) const ;
+
+        // Creates _active_vap (one entry per vapour species) if needed
+        Field3D<int>& ensure_active_vap(const Grid& g, Molecules& mol, const Field<Prims>& w_gas) ;
+
+        // Time step limit, including the vapour if active_vap is given. debug
+        // prints where the limit is set (without the radial scan).
+        double CFL_limit(const Grid& g, const Field3D<Prims>& w, const Field<Prims>& w_gas,
+                         const Field3D<int>* active_vap, bool debug) ;
 
 
         bool _DoDiffusion = true ;
