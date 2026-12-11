@@ -13,7 +13,7 @@ enum class RadialSpacing {
 } ;
 
 enum class ThetaSpacing {
-    linear, subdiv, power
+    linear, subdiv, power, sinh
 } ;
 
 // Specify whether a field is staggered
@@ -132,6 +132,7 @@ class Grid {
         ThetaSpacing theta_spacing = ThetaSpacing::linear ;
         double theta_subdiv = 0.;
         double theta_power = 0.;
+        double theta_sinh_scale = 0.;   // ThetaSpacing::sinh: theta_e = theta_sinh_scale * sinh(xi), xi uniform
         double R_power = 0.;
         int index = -1;
     } ;

@@ -5,6 +5,7 @@
 #include <sstream>
 #include <fstream>
 #include <filesystem>
+#include <stdexcept>
 
 #include "dustdynamics.h"
 #include "grid.h"
@@ -172,6 +173,35 @@ Grid::Grid(Grid::params p)
         }
         break ;
       
+      case ThetaSpacing::sinh: {
+        // theta_e = theta_s sinh(xi) with xi uniform: cells of ~theta_s dxi near
+        // theta = 0 (|theta| < theta_s), log-spaced cells (dtheta/theta ~ dxi) above.
+        // For theta_min = 0 the ghost cells are the mirror image of the first
+        // interior cells (sinh is odd).
+        double th_s = p.theta_sinh_scale ;
+        if (!(th_s > 0)) 
+            throw std::invalid_argument("ThetaSpacing::sinh needs theta_sinh_scale > 0") ;
+        double xi0 = std::asinh(p.theta_min/th_s) ;
+        double dxi = (std::asinh(p.theta_max/th_s) - xi0) / Nphi ;
+
+        for (int i=0; i < Nphi + 2*Nghost + 1; i++) {
+            double th = th_s * std::sinh(xi0 + (i - Nghost)*dxi) ;
+            if (i == Nghost) th = p.theta_min ;
+            if (i == Nphi + Nghost) th = p.theta_max ;
+            _sin_theta_e[i] = std::sin(th) ;
+            _cos_theta_e[i] = std::cos(th) ;
+            _tan_theta_e[i] = std::tan(th) ;
+        }
+        for (int i=0; i < Nphi + 2*Nghost; i++) {
+            _tan_theta_c[i] = 0.5*(_tan_theta_e[i+1] + _tan_theta_e[i]) ;
+            th0 = std::atan(_tan_theta_c[i]) ;
+
+            _sin_theta_c[i] = std::sin(th0) ;
+            _cos_theta_c[i] = std::cos(th0) ;
+        }
+        break ;
+      }
+
       case ThetaSpacing::subdiv:
         dt = (p.theta_max + p.theta_subdiv - 2*p.theta_min) / Nphi ;
         th0 = p.theta_min - Nghost * (dt/2.) ;
